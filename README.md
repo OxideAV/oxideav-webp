@@ -551,7 +551,7 @@ budget.
 Instructions retired by one default-effort (`4`) call at quality 80
 (`/usr/bin/time -l`, the difference between a process making `n + 1`
 calls and one making one; independent of the machine's load), in
-millions, with efforts `0`, `2` and `6` for scale:
+millions, before → after, with efforts `0`, `2` and `6` for scale:
 
 | picture | size | effort 0 | effort 2 | effort 4 (default) | effort 6 |
 |---|---|---:|---:|---:|---:|
