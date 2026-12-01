@@ -1,11 +1,13 @@
 //! `EncodeOptions::method` and `threads` on the lossy (`VP8 `) path (#47).
 //!
-//! Methods `0`, `1`, `2` are the three reduced macroblock mode searches;
-//! `3..=4` write the exhaustive single-pass encode of earlier versions
-//! (the default, pinned in `lossy_output_pins.rs`); `5` fits the RFC 6386
-//! §13.4 token-probability updates to the picture (never larger than
-//! `4`); `6` also picks the §9.4 loop-filter level by reconstruction
-//! error. The bytes are the same for every thread budget. The alpha
+//! Every method fits the RFC 6386 §13.4 token-probability updates to
+//! the picture in its one mode search. Methods `0`, `1`, `2` are the
+//! cost-model searches of growing width and write no loop filter;
+//! `3..=4` (the default, pinned in `lossy_output_pins.rs`) are the
+//! search of `2` with the §9.4 loop-filter level chosen on a sample of
+//! the picture; `5` is the exhaustive search; `6` runs it twice and
+//! measures every loop-filter level (never larger than `5`).
+//! The bytes are the same for every thread budget. The alpha
 //! plane is always exact: at methods `0..=2` it goes through the quick
 //! `ALPH` coder (a §2.7.1.2 filter and a single-candidate lossless
 //! stream), above them through the lossless search at the same level;
@@ -28,6 +30,20 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 
 fn rgb_of(rgba: &[u8]) -> Vec<u8> {
     rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+}
+
+/// The RFC 6386 §9.6 `loop_filter_level` a lossy file's key frame
+/// carries (`0` = the frame is not filtered).
+fn loop_filter_level(file: &[u8]) -> u8 {
+    let chunk = oxideav_webp::extract_lossy_chunk(file)
+        .expect("container")
+        .expect("a VP8 chunk");
+    // §9.1: a key frame's first partition starts after the 3-byte frame
+    // tag, the 3-byte start code and the two 16-bit dimension fields.
+    let first_partition = &chunk.bitstream()[10..];
+    oxideav_vp8::Vp8CodedHeader::parse(first_partition, true)
+        .expect("frame header")
+        .loop_filter_level
 }
 
 /// Every method's lossy encode at `quality`, methods `0..=6`.
@@ -55,21 +71,50 @@ fn lossy_method_ladder() {
     let default = encode_rgba8(w, h, &rgba, &EncodeOptions::default().with_quality(80.0))
         .expect("lossy encode");
 
-    // 0, 1, 2 are three different reduced searches; 3 and 4 are one
-    // encode, the default.
+    // 0, 1, 2 are three different searches; 3 and 4 are one encode, the
+    // default.
     let q80 = encode_every_method(w, h, &rgba, 80.0);
-    for m in 0..=2 {
-        assert_ne!(q80[m], q80[4], "q80: method {m} is a reduced search");
+    for m in 0..=1 {
         assert_ne!(q80[m], q80[m + 1], "q80: methods {m} and {} differ", m + 1);
     }
     assert_eq!(q80[3], q80[4], "q80: method 3 encodes like 4");
     assert_eq!(default, q80[4], "the default lossy encode is method 4");
-    // 5 fits the §13.4 probabilities: a different wire, never larger.
-    assert_ne!(q80[5], q80[4], "q80: method 5 refits the probabilities");
-    assert!(q80[5].len() <= q80[4].len(), "q80: method 5 larger than 4");
-    // 6 adds the loop-filter search: same coefficients as 5 here, so the
-    // same size class, and a reconstruction at least as close.
     let p = |file: &[u8]| psnr(&rgb_of(&decode(file).expect("decode").to_rgba8()), &src);
+    // 3 is the search of 2 plus a loop filter chosen by reconstruction
+    // error: the same partitions (so the same size) under a different
+    // frame header, and pixels at least as close to the source.
+    assert_ne!(q80[3], q80[2], "q80: method 3 writes a loop filter");
+    assert_eq!(
+        q80[3].len(),
+        q80[2].len(),
+        "q80: methods 2 and 3 differ in size"
+    );
+    assert_eq!(
+        loop_filter_level(&q80[2]),
+        0,
+        "q80: method 2 writes no loop filter"
+    );
+    assert_ne!(
+        loop_filter_level(&q80[3]),
+        0,
+        "q80: method 3 loop-filter level"
+    );
+    assert!(
+        p(&q80[3]) > p(&q80[2]),
+        "q80: method 3 {:.2} dB against method 2 {:.2} dB",
+        p(&q80[3]),
+        p(&q80[2])
+    );
+    // 5 is the exhaustive search: a different stream.
+    assert_ne!(q80[5], q80[4], "q80: method 5 is the exhaustive search");
+    assert_ne!(
+        loop_filter_level(&q80[5]),
+        0,
+        "q80: method 5 loop-filter level"
+    );
+    // 6 repeats that search and keeps the smaller stream: never larger
+    // than 5, and with every loop-filter level measured, as close.
+    assert!(q80[6].len() <= q80[5].len(), "q80: method 6 larger than 5");
     assert!(
         p(&q80[6]) >= p(&q80[5]) - 0.05,
         "q80: method 6 {:.2} dB against method 5 {:.2} dB",
@@ -84,7 +129,8 @@ fn lossy_method_ladder() {
     // The same ladder at a fine quantiser.
     let q95 = encode_every_method(w, h, &rgba, 95.0);
     assert_eq!(q95[3], q95[4], "q95: method 3 encodes like 4");
-    assert_ne!(q95[0], q95[4], "q95: method 0 is a reduced search");
+    assert_ne!(q95[0], q95[4], "q95: method 0 is a shortlisted search");
+    assert!(q95[6].len() <= q95[5].len(), "q95: method 6 larger than 5");
     for (m, file) in q95.iter().enumerate() {
         let db = p(file);
         assert!(db > 33.0, "q95 method {m}: PSNR {db:.2} dB");

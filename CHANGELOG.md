@@ -36,25 +36,45 @@ All notable changes to `oxideav-webp` are recorded here.
   budget with `with_threads(n)` (`0` still means every core) or, on the
   framework path, an `ExecutionContext`. Output bytes are unaffected.
 
-- **Lossy `EncodeOptions::method` ladder** (#47). `0`, `1` and `2` are
-  the VP8 encoder's three reduced macroblock mode searches (`2` compares
-  every prediction mode with a cost model and codes only the winners,
-  `1` also shortlists the sub-block modes, `0` shortlists harder and
-  rounds coefficients plainly); `3..=4` stay the exhaustive single-pass
-  encode (the default output is unchanged byte-for-byte,
-  `tests/lossy_output_pins.rs`); `5` fits the RFC 6386 §13.4
-  token-probability updates to the picture (two passes, the smaller wire
-  ships: never larger than `4`); `6` also picks the §9.4 loop-filter
-  level that minimises the reconstruction error. (0.3.2 output changes
-  for methods `0..=2` and `5..=6`.) Timings and sizes: the README's
-  performance tables. Oracle direction H runs methods 0, 4, 5, 6 at
-  quality 70 and 0, 6 at 95 through a black-box decoder.
-- **Measured** (README, Performance; minimum of interleaved passes on a
-  shared 18-core machine): lossy `encode_rgb8` at quality 80, default
-  effort, 800 x 533: 46.5 ms to 45.6 / 12.9 / 7.9 ms on 1 / 4 / 8
-  threads, same bytes; effort 0: 11.7 / 3.6 / 2.6 ms for 17 % more
-  bytes. 2400 x 1600: 413 ms to 381 / 102 / 62 ms; effort 0:
-  99 / 29 / 19 ms.
+- **Lossy encode: new default, new `EncodeOptions::method` ladder**
+  (#47), on `oxideav-vp8` 0.2.10 (now the dependency floor). **Every
+  lossy file changes** against 0.3.2, at every level, stills and
+  animation frames alike: the RFC 6386 §13.4 token-probability updates
+  are now fitted to the picture inside the one mode search at every
+  level, and the levels are
+
+  | `method` | macroblock mode search | §9.4 loop filter |
+  |---|---|---|
+  | `0` | cost model, hardest shortlist, plain coefficient rounding | none (level 0) |
+  | `1` | cost model, sub-block modes shortlisted | none |
+  | `2` | cost model over every prediction mode, only the winners coded | none |
+  | `3`, `4` (default) | as `2` | level and sharpness chosen on a sample of the picture |
+  | `5` | exhaustive | chosen on a sample |
+  | `6` | exhaustive, twice (the smaller stream ships: never larger than `5`) | every level measured on the whole picture |
+
+  The default was the exhaustive search against the §13.5 default
+  probabilities with no loop filter (0.3.2 methods `3..=4`). What the
+  change does to a default-effort file, measured (`examples/lossy_ladder`,
+  one thread, smallest of 7 runs on a shared machine; PSNR over R, G, B
+  of the decoded file, SSIM on luma): 800 x 533 synthetic photo-like
+  picture at quality 80, 46.4 ms / 28 872 bytes / 34.99 dB / 0.9023 to
+  29.1 ms / 28 104 bytes / 35.49 dB / 0.9064; an 800 x 533 photograph,
+  27.5 ms / 9 534 bytes / 39.74 dB / 0.9864 to 19.1 ms / 8 608 bytes /
+  40.85 dB / 0.9910. Method `2` is the default's search without the
+  loop-filter choice: 24.4 ms and 14.7 ms on the same two pictures, at
+  the pixels' quality of the old default (35.01 dB, 39.76 dB). The
+  decoded picture of a default file is now loop-filtered (it never was
+  before); a reader that skips the §15 filter shows a different picture
+  from one that applies it. The byte-exact 0.3.2 default is no longer
+  reachable through this crate's options. The ladder is one function,
+  `lossy_keyframe_options`, for stills, the alpha route, animation
+  frames, `Vp8LossyEncoder` and the `webp_vp8` registry encoder
+  (`effort` option); `tests/lossy_effort.rs` checks what each level
+  writes, `tests/lossy_output_pins.rs` pins the new default bytes.
+- `examples/lossy_ladder.rs`: quality x effort x threads table of
+  encode time, bytes, PSNR and SSIM for a raw RGB file or the built-in
+  synthetic picture; can keep every file and the source for other
+  tools.
 - **The lossy encode uses the thread budget.** `EncodeOptions::threads`
   (and the registry encoders' budget) now reaches the RGB to Y′CbCr
   conversion (bands of row pairs) and the VP8 key-frame encode
@@ -161,7 +181,7 @@ All notable changes to `oxideav-webp` are recorded here.
   serial.
 - Test pins: the lossy pins are taken at the default method; the
   method-6 `ALPH`-plane pins pin the `ALPH` payload (unchanged) rather
-  than the whole file, whose `VP8 ` part method 6 now refits.
+  than the whole file.
 
 - API hygiene: `AnimFrameMode` and `DownsampleKernel` are
   `#[non_exhaustive]` enums; `AnimFrame`, `DeltaConfig` and

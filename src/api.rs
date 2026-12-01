@@ -297,19 +297,27 @@ impl EncodeOptions {
     /// parse. Every level is exactly lossless; lower levels write somewhat
     /// larger files much faster.
     ///
-    /// Lossy (`VP8 `): `0`, `1` and `2` run a reduced macroblock mode
-    /// search — `2` compares every prediction mode with a cost model and
-    /// codes only the winners (about half the default's time for the
-    /// same size within a percent), `1` also shortlists the sub-block
-    /// modes, `0` shortlists harder and rounds coefficients plainly
-    /// (about a quarter of the time, a few percent more bytes). `3..=4`
-    /// are the exhaustive search and write the output of earlier
-    /// versions; `5` adds the RFC 6386 §13.4 token-probability updates
-    /// fitted to the picture (a second pass, 4-26 % fewer bytes at the
-    /// same pixels); `6` also picks the §9.4 loop-filter level that
-    /// minimises the reconstruction error (better quality at the same
-    /// size, about 3-4x the default's time). The alpha plane is a
-    /// lossless image and follows the lossless levels.
+    /// Lossy (`VP8 `) — every level fits the RFC 6386 §13.4
+    /// token-probability updates to the picture inside its one mode
+    /// search:
+    ///
+    /// | level | macroblock mode search | §9.4 loop filter |
+    /// |---|---|---|
+    /// | `0` | cost model, hardest shortlist, plain coefficient rounding | none (level 0) |
+    /// | `1` | cost model, sub-block modes shortlisted | none |
+    /// | `2` | cost model over every prediction mode, only the winners coded | none |
+    /// | `3`, `4` (default) | as `2` | level and sharpness chosen on a sample of the picture |
+    /// | `5` | exhaustive: every candidate transformed, quantised, measured | chosen on a sample |
+    /// | `6` | exhaustive, run twice (the second against the first's fitted probabilities; the smaller stream ships) | every level measured on the whole picture |
+    ///
+    /// `2` is about half the time of the default of versions up to
+    /// 0.3.2 for a file 3-10 % smaller at the same pixels' quality; the
+    /// default adds the loop-filter choice (a few milliseconds per
+    /// megapixel) for 0.3-1.3 dB at the same bytes on coarse and medium
+    /// quantisers. `5` and `6` cost about 1.7x and 5x the default for
+    /// zero to three percent fewer bytes. The README's performance
+    /// section has the measured ladder. The alpha plane is a lossless
+    /// image and follows the lossless levels.
     pub fn with_method(mut self, method: u8) -> Self {
         self.method = method.min(vp8l_encode::MAX_LOSSLESS_METHOD);
         self
@@ -1599,15 +1607,20 @@ fn encode_lossy_parts(
     Ok((vp8?, alph_payload))
 }
 
-/// Lowest `EncodeOptions::method` that fits the RFC 6386 §13.4
-/// `token_prob_update()` layer to the picture (two passes; the smaller
-/// wire ships).
-const LOSSY_FITTED_PROBS_MIN_METHOD: u8 = 5;
+/// Lowest `EncodeOptions::method` that chooses the RFC 6386 §9.4
+/// loop-filter level and sharpness on a sample of the picture (bands of
+/// macroblock rows); below it the frame is written unfiltered (level 0).
+const LOSSY_SAMPLED_LOOP_FILTER_MIN_METHOD: u8 = 3;
 
-/// Lowest `EncodeOptions::method` that searches the §9.4 loop-filter
-/// level minimising the post-§15 reconstruction error (the default
-/// writes level 0, no filter).
-const LOSSY_AUTO_LOOP_FILTER_MIN_METHOD: u8 = 6;
+/// Lowest `EncodeOptions::method` that runs the exhaustive macroblock
+/// mode search (every candidate transformed, quantised and measured).
+const LOSSY_EXHAUSTIVE_SEARCH_MIN_METHOD: u8 = 5;
+
+/// The `EncodeOptions::method` that also repeats the mode search against
+/// the token probabilities fitted to the first one (the smaller stream
+/// ships) and measures every §9.4 loop-filter level and sharpness on
+/// the whole reconstruction.
+const LOSSY_SECOND_SEARCH_MIN_METHOD: u8 = 6;
 
 /// Highest `EncodeOptions::method` at which the alpha plane of a lossy
 /// encode goes through the quick `ALPH` coder (a §2.7.1.2 filter and a
@@ -1619,21 +1632,39 @@ const LOSSY_QUICK_ALPHA_MAX_METHOD: u8 = vp8l_encode::MAX_VALUE_PLANE_EFFORT;
 const LOSSY_ALPHA_THREAD_MIN_PIXELS: usize = 64 * 64;
 
 /// The VP8 mode-search effort of lossy `EncodeOptions::method` `0..=6`:
-/// `0`, `1` and `2` are the three reduced searches, everything above is
-/// the exhaustive one.
+/// `0` and `1` are the two shortlisted searches, `2..=4` the cost-model
+/// search over every prediction mode, `5..=6` the exhaustive one.
 pub(crate) fn lossy_mode_search(method: u8) -> oxideav_vp8::EncodeEffort {
     match method {
         0 => oxideav_vp8::EncodeEffort::Fastest,
         1 => oxideav_vp8::EncodeEffort::Fast,
-        2 => oxideav_vp8::EncodeEffort::Balanced,
+        m if m < LOSSY_EXHAUSTIVE_SEARCH_MIN_METHOD => oxideav_vp8::EncodeEffort::Balanced,
         _ => oxideav_vp8::EncodeEffort::Thorough,
     }
 }
 
+/// The VP8 key-frame controls of lossy `EncodeOptions::method` `0..=6`
+/// on up to `threads` threads — the one place the levels are defined
+/// (see [`EncodeOptions::with_method`]). At every level the RFC 6386
+/// §13.4 token-probability updates are fitted to the picture inside the
+/// one search.
+pub(crate) fn lossy_keyframe_options(
+    method: u8,
+    threads: usize,
+) -> oxideav_vp8::KeyframeEncodeOptions {
+    let second_search = method >= LOSSY_SECOND_SEARCH_MIN_METHOD;
+    oxideav_vp8::KeyframeEncodeOptions::new()
+        .with_effort(lossy_mode_search(method))
+        .with_threads(threads)
+        .with_token_prob_fit(true)
+        .with_sampled_loop_filter(method >= LOSSY_SAMPLED_LOOP_FILTER_MIN_METHOD && !second_search)
+        .with_auto_loop_filter(second_search)
+        .with_fitted_token_prob_updates(second_search)
+}
+
 /// Encode the `VP8 ` key frame of a lossy still under `tuning` (see
-/// [`EncodeOptions::with_method`]) on up to `threads` threads. Methods
-/// `3..=4` are the single-pass exhaustive encode of earlier versions,
-/// byte for byte; the bytes never depend on `threads`.
+/// [`EncodeOptions::with_method`]) on up to `threads` threads; the bytes
+/// never depend on `threads`.
 fn encode_vp8_keyframe(
     frame: &oxideav_vp8::I420Frame<'_>,
     tuning: LossyTuning,
@@ -1642,11 +1673,7 @@ fn encode_vp8_keyframe(
     let params = oxideav_vp8::KeyframeParams::default()
         .with_y_ac_qi(tuning.qindex)
         .with_trellis_strength(tuning.trellis);
-    let options = oxideav_vp8::KeyframeEncodeOptions::new()
-        .with_effort(lossy_mode_search(tuning.method))
-        .with_threads(threads)
-        .with_fitted_token_prob_updates(tuning.method >= LOSSY_FITTED_PROBS_MIN_METHOD)
-        .with_auto_loop_filter(tuning.method >= LOSSY_AUTO_LOOP_FILTER_MIN_METHOD);
+    let options = lossy_keyframe_options(tuning.method, threads);
     oxideav_vp8::encode_keyframe_with_options(frame, &params, &options)
 }
 

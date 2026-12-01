@@ -8,8 +8,9 @@
 //! and the file must decode to the input's size with its alpha plane
 //! exact.
 //!
-//! The reduced mode searches (methods `0..=2`) are reached by no other
-//! harness; `contract_encode` drives the default level on one thread.
+//! The shortlisted mode searches (methods `0..=1`), the exhaustive one
+//! (`5`) and the doubled search (`6`) are reached by no other harness;
+//! `contract_encode` drives the default level on one thread.
 //!
 //! Byte 0: width - 1 (low 6 bits); byte 1: height - 1 (low 6 bits);
 //! byte 2: method (low 3 bits, 7 -> 0), threads (bits 3..5, + 2) and

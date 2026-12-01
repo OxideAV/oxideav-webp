@@ -23,8 +23,10 @@ oxideav-core = { version = "0.1", optional = true }
 # own `registry` feature gates that, and we leave it off here. The lossy
 # decode + `From<oxideav_vp8::Vp8Error>` adapter are part of the standalone
 # surface, so this is a non-optional dependency. vp8 is
-# at 0.2 (not 0.1) per the workspace major-bump rule.
-oxideav-vp8 = { version = "0.2", default-features = false }
+# at 0.2 (not 0.1) per the workspace major-bump rule; 0.2.10 is the
+# first release with the one-search token-probability fit, the sampled
+# loop-filter search and `KeyframeEncodeOptions::exhaustive`.
+oxideav-vp8 = { version = "0.2.10", default-features = false }
 
 [features]
 default = ["registry"]

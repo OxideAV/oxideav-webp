@@ -99,7 +99,7 @@ const MAX_VP8_DIMENSION: u32 = 0x3FFF;
 /// let y = vec![128u8; 32 * 16];
 /// let (u, v) = (vec![128u8; 16 * 8], vec![128u8; 16 * 8]);
 /// let webp = Vp8LossyEncoder::with_quality(80.0)
-///     .with_effort(1) // a reduced mode search: faster, slightly larger
+///     .with_effort(1) // a shortlisted mode search: faster, slightly larger
 ///     .with_threads(4) // same bytes for every thread count
 ///     .encode_yuv420(w, h, &y, 32, &u, &v, 16)
 ///     .expect("encode");
@@ -135,9 +135,10 @@ impl Vp8LossyEncoder {
     /// Builder: encoder effort `0` (fastest) to `6` (slowest, smallest);
     /// larger values are treated as `6`. The levels are the lossy ones of
     /// [`EncodeOptions::with_method`](crate::EncodeOptions::with_method):
-    /// `0`, `1`, `2` are reduced mode searches, `3..=4` the exhaustive
-    /// search (the default, and the bytes of earlier versions), `5` adds
-    /// fitted token probabilities, `6` a loop-filter search.
+    /// `0`, `1`, `2` are cost-model mode searches of growing width,
+    /// `3..=4` (the default) add a loop filter chosen on a sample of the
+    /// picture, `5` is the exhaustive search, `6` runs it twice and
+    /// measures every loop-filter level.
     pub fn with_effort(mut self, effort: u8) -> Self {
         self.effort = effort.min(MAX_EFFORT);
         self
@@ -198,8 +199,9 @@ impl Vp8LossyEncoder {
     }
 }
 
-/// Effort of the lossy encoders when none is asked for: the exhaustive
-/// mode search, one pass.
+/// Effort of the lossy encoders when none is asked for: the cost-model
+/// mode search over every prediction mode, with the loop filter chosen
+/// on a sample of the picture.
 pub const DEFAULT_EFFORT: u8 = 4;
 
 /// Highest effort level.
@@ -439,7 +441,7 @@ impl oxideav_core::CodecOptionsStruct for WebpVp8EncoderOptions {
             name: "effort",
             kind: oxideav_core::OptionKind::U32,
             default: oxideav_core::OptionValue::U32(DEFAULT_EFFORT as u32),
-            help: "encoder effort: 0 fastest .. 6 smallest (0-2 reduced mode search, 3-4 exhaustive, 5 fitted token probabilities, 6 loop-filter search)",
+            help: "encoder effort: 0 fastest .. 6 smallest (0-2 cost-model mode search, 3-4 add a sampled loop-filter choice, 5 exhaustive search, 6 two searches and a full loop-filter search)",
         },
         oxideav_core::OptionField {
             name: "threads",

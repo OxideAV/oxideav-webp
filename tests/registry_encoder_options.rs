@@ -117,8 +117,8 @@ fn lossy_options_bag_matches_the_direct_encoder() {
             .expect("direct")
     );
 
-    // `effort` and `qindex` reach the encoder; every level is its own
-    // bitstream up to the exhaustive search.
+    // `effort` and `qindex` reach the encoder; every level but the
+    // default's twin (3) is its own bitstream.
     let mut seen = Vec::new();
     for effort in 0..=6u8 {
         let mut with_options = base.clone();
