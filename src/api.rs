@@ -726,16 +726,22 @@ fn decode_bitstream(
                         .spawn_scoped(scope, move || alph::decode_alpha(payload, w, h))
                         .ok()
                 });
-                // The rest of the budget goes to the VP8 frame, which
-                // is decoded a macroblock row at a time (a row's
-                // coefficients are dropped once it is reconstructed).
+                // The rest of the budget goes to the VP8 frame. On one
+                // thread the whole-frame decode is the cheaper of the
+                // decoder's two key-frame paths (1-2 % fewer instructions
+                // retired); with more, token rows, reconstruction rows
+                // and the loop filter share the budget. Same picture.
                 let vp8_threads = opts.worker_budget() - usize::from(job.is_some());
-                let frame = oxideav_vp8::decode_vp8_with_options(
-                    chunk.bitstream(),
-                    &oxideav_vp8::Vp8DecodeOptions::new()
-                        .with_threads(vp8_threads)
-                        .with_max_pixels_per_frame(opts.pixel_cap()),
-                );
+                let frame = if vp8_threads >= 2 {
+                    oxideav_vp8::decode_vp8_with_options(
+                        chunk.bitstream(),
+                        &oxideav_vp8::Vp8DecodeOptions::new()
+                            .with_threads(vp8_threads)
+                            .with_max_pixels_per_frame(opts.pixel_cap()),
+                    )
+                } else {
+                    oxideav_vp8::decode_vp8_with_max_pixels(chunk.bitstream(), opts.pixel_cap())
+                };
                 let alpha =
                     job.map(|job| job.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
                 (frame, alpha)

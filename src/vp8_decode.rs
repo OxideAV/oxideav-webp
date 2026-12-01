@@ -1,8 +1,7 @@
 //! §2.5 `VP8 ` (lossy) bitstream decode → packed RGBA.
 //!
 //! The `VP8 ` chunk payload is handed to the `oxideav-vp8` sibling crate's
-//! [`oxideav_vp8::decode_vp8_with_options`] entry point (a macroblock
-//! row at a time), which returns the fully
+//! [`oxideav_vp8::decode_vp8`] entry point, which returns the fully
 //! reconstructed, loop-filtered I420 key-frame
 //! ([`oxideav_vp8::Vp8DecodedFrame`]). This module converts that 4:2:0
 //! picture to packed 8-bit `[R, G, B, A]` with the exact limited-range
@@ -16,13 +15,13 @@
 //! the caller hands over the extracted `VP8 ` bitstream; alpha is filled
 //! opaque (the `ALPH` plane is layered on by the caller).
 
-use oxideav_vp8::{DecodeError, Vp8DecodeOptions, Vp8DecodedFrame, decode_vp8_with_options};
+use oxideav_vp8::{DecodeError, Vp8DecodedFrame, decode_vp8};
 
 /// Decode a §2.5 `VP8 ` lossy bitstream (the `VP8 ` chunk payload, RFC
 /// 6386 §9.1 frame tag included) to `(width, height, rgba)` — packed
 /// `[R, G, B, A]` bytes, alpha `0xff`.
 pub fn decode_lossy_rgba(bitstream: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
-    let frame = decode_vp8_with_options(bitstream, &Vp8DecodeOptions::new())?;
+    let frame = decode_vp8(bitstream)?;
     let (w, h) = (frame.width, frame.height);
     let rgba = yuv420_to_rgba(&frame);
     Ok((w, h, rgba))

@@ -337,8 +337,8 @@ fn threaded_decode_matches_the_serial_decode() {
 /// The decode thread budget reaches the `VP8 ` frame itself (token rows,
 /// reconstruction rows and the §15 loop filter): the planes of an opaque
 /// picture are the same at every budget, for an unfiltered file (method
-/// 2) and for filtered ones (the default, and method 6), and a truncated
-/// file fails the same way.
+/// 2) and for filtered ones (the default, and method 6), and a damaged
+/// file gives the same outcome.
 #[test]
 fn threaded_vp8_decode_matches_the_serial_decode() {
     let (w, h) = (331u32, 250u32);
@@ -355,18 +355,35 @@ fn threaded_vp8_decode_matches_the_serial_decode() {
                 .expect("threaded decode");
             assert!(threaded == serial, "method {method}, {threads} threads");
         }
-        let cut = &file[..file.len() * 2 / 3];
-        let serial_cut = decode(cut).map(|image| image.planes);
-        let threaded_cut =
-            decode_with(cut, &DecodeOptions::default().with_threads(4)).map(|image| image.planes);
-        match (serial_cut, threaded_cut) {
-            (Ok(a), Ok(b)) => assert!(a == b, "method {method}: truncated file planes"),
-            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
-            (a, b) => panic!(
-                "method {method}: truncated file decodes on one budget only ({} / {})",
-                a.is_ok(),
-                b.is_ok()
-            ),
+        // Damaged files: a zeroed tail, or one flipped bit anywhere past
+        // the RIFF header, gives the same planes, or the same error, on
+        // one thread and on four.
+        let outcome = |bytes: &[u8], threads: usize| {
+            decode_with(bytes, &DecodeOptions::default().with_threads(threads))
+                .map(|image| image.planes)
+                .map_err(|e| e.to_string())
+        };
+        let mut state = 0x2545_f491_4f6c_dd1du64 ^ u64::from(method);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+        for case in 0..80 {
+            let mut damaged = file.clone();
+            if case % 2 == 0 {
+                // Lost tail: zeroed, so the container still parses.
+                let from = 40 + next() % (file.len() - 40);
+                damaged[from..].fill(0);
+            } else {
+                let at = 12 + next() % (file.len() - 12);
+                damaged[at] ^= 1 << (next() % 8);
+            }
+            assert!(
+                outcome(&damaged, 1) == outcome(&damaged, 4),
+                "method {method}, damaged file {case}: one thread and four disagree"
+            );
         }
     }
 }

@@ -311,3 +311,40 @@ fn black_box_tool_reads_a_lossy_animation() {
         );
     }
 }
+
+/// The first frame of a lossy animation is a whole-canvas key frame
+/// coded like a still: at every `method` its `VP8 ` chunk is the one
+/// `encode_rgba8` writes for the same pixels, so animation frames follow
+/// the lossy effort ladder (mode search, loop-filter choice) exactly.
+#[test]
+fn lossy_animation_frames_follow_the_still_effort_ladder() {
+    /// The payload of the first `VP8 ` chunk in `file`.
+    fn first_vp8_chunk(file: &[u8]) -> &[u8] {
+        let at = file
+            .windows(4)
+            .position(|c| c == b"VP8 ")
+            .expect("a VP8 chunk");
+        let size = u32::from_le_bytes(file[at + 4..at + 8].try_into().expect("size")) as usize;
+        &file[at + 8..at + 8 + size]
+    }
+    let (w, h) = (96u32, 64u32);
+    let frames = scene_frames(w, h, 2);
+    let first_pixels = frames[0].image.to_rgba8();
+    let mut seen = Vec::new();
+    for method in 0..=6u8 {
+        let opts = EncodeOptions::default()
+            .with_quality(75.0)
+            .with_method(method);
+        let animation = encode_animation(&frames, &opts).expect("lossy animation");
+        let still = oxideav_webp::encode_rgba8(w, h, &first_pixels, &opts).expect("lossy still");
+        assert!(
+            first_vp8_chunk(&animation) == first_vp8_chunk(&still),
+            "method {method}: the animation's first frame is not the still's key frame"
+        );
+        seen.push(first_vp8_chunk(&animation).to_vec());
+    }
+    assert_eq!(seen[3], seen[4], "methods 3 and 4 are one encode");
+    for method in [0usize, 1, 2, 5, 6] {
+        assert_ne!(seen[method], seen[4], "method {method} differs from 4");
+    }
+}
