@@ -54,27 +54,71 @@ All notable changes to `oxideav-webp` are recorded here.
 
   The default was the exhaustive search against the §13.5 default
   probabilities with no loop filter (0.3.2 methods `3..=4`). What the
-  change does to a default-effort file, measured (`examples/lossy_ladder`,
-  one thread, smallest of 7 runs on a shared machine; PSNR over R, G, B
-  of the decoded file, SSIM on luma): 800 x 533 synthetic photo-like
-  picture at quality 80, 46.4 ms / 28 872 bytes / 34.99 dB / 0.9023 to
-  29.1 ms / 28 104 bytes / 35.49 dB / 0.9064; an 800 x 533 photograph,
-  27.5 ms / 9 534 bytes / 39.74 dB / 0.9864 to 19.1 ms / 8 608 bytes /
-  40.85 dB / 0.9910. Method `2` is the default's search without the
-  loop-filter choice: 24.4 ms and 14.7 ms on the same two pictures, at
-  the pixels' quality of the old default (35.01 dB, 39.76 dB). The
-  decoded picture of a default file is now loop-filtered (it never was
-  before); a reader that skips the §15 filter shows a different picture
-  from one that applies it. The byte-exact 0.3.2 default is no longer
-  reachable through this crate's options. The ladder is one function,
+  change does to a default-effort file at quality 80, one thread
+  (`examples/lossy_ladder`; instructions retired per call, which do not
+  depend on the machine's load, and the smallest of 9 wall-clock runs
+  on a shared machine; PSNR over R, G, B of the decoded file, SSIM on
+  luma):
+
+  | picture | before | after |
+  |---|---|---|
+  | 800 x 533 synthetic | 940 M instr., 48.2 ms, 28 872 B, 34.99 dB, 0.9023 | 520 M, 29.7 ms, 28 104 B, 35.49 dB, 0.9064 |
+  | 800 x 533 photograph | 604 M, 28.8 ms, 9 534 B, 39.74 dB, 0.9864 | 415 M, 19.3 ms, 8 608 B, 40.85 dB, 0.9910 |
+  | 4000 x 3000 synthetic | 23 879 M, 1272 ms, 705 310 B, 35.34 dB, 0.9039 | 11 113 M, 791 ms, 682 272 B, 35.80 dB, 0.9071 |
+  | 4000 x 3000 photograph | 11 474 M, 504 ms, 70 868 B, 43.68 dB, 0.9887 | 8 334 M, 380 ms, 68 912 B, 44.11 dB, 0.9888 |
+
+  Method `2` is the default's search without the loop-filter choice:
+  396 M / 299 M instructions (24.6 ms / 15.1 ms) on the two 800 x 533
+  pictures, at the PSNR of the old default (35.01 dB, 39.76 dB) and
+  the new default's bytes. Methods `5` and `6` cost 1.7-2x and 5-7x
+  the default for a file between 1 % larger and 5 % smaller. What a
+  caller should know about the new default: its files carry a loop
+  filter (0.3.2's never did), so they decode about 40 % slower than an
+  unfiltered file of the same size (4000 x 3000, one thread: 84 ms
+  against 60 ms) — `method` `2` writes the unfiltered one; and the
+  byte-exact 0.3.2 output is no longer reachable through this crate's
+  options. With 8 threads a small picture encodes more slowly than it
+  did (256 x 170 default: 1.5 to 2.1 ms; 4.2 ms on one thread), a
+  large one faster (4000 x 3000: 196 to 158 ms): the VP8 encoder's
+  workers now sleep where they spun. The ladder is one function,
   `lossy_keyframe_options`, for stills, the alpha route, animation
   frames, `Vp8LossyEncoder` and the `webp_vp8` registry encoder
   (`effort` option); `tests/lossy_effort.rs` checks what each level
-  writes, `tests/lossy_output_pins.rs` pins the new default bytes.
+  writes, `tests/anim_coding.rs` that an animation's key frame is the
+  still's at every level, `tests/lossy_output_pins.rs` pins the new
+  default bytes. Full ladder (three sizes, three qualities, every
+  level, 1 and 8 threads, two pictures), a black-box encoder at matched
+  PSNR, and the interoperability matrix: README, "Lossy ladder", and
+  `BENCHMARKS.md`.
+- **Interoperability of the lossy option matrix**, measured: 424 files
+  (two pictures, four sizes from 61 x 47 to 4000 x 3000, opaque and
+  with alpha, five qualities, every method, 1 and 8 threads) decoded by
+  two black-box decoders to exactly this crate's Y′CbCr (and alpha)
+  planes, 424 of 424 each; a third comparison in RGBA and two more
+  tools through PNG pass 424 of 424 within their colour-conversion
+  tolerance. `tests/lossy_matrix_pins.rs` pins 84 cells of that matrix
+  (file bytes and decoded planes, by hash) that the two decoders read
+  to exactly the pinned planes, so the result holds without the tools.
+- **Lossy decode on the thread budget.** `DecodeOptions::threads` (and
+  the framework decoder's `ExecutionContext`) now reaches the `VP8 `
+  frame: with two or more threads left after the alpha plane's, the
+  frame is decoded a macroblock row at a time with token rows,
+  reconstruction rows and the loop filter sharing the budget
+  (`oxideav_vp8::decode_vp8_with_options`). Same planes at every
+  budget, and the same outcome on damaged files (`tests/lossy_effort.rs`:
+  zeroed tails and flipped bits; 18 000 such files compared once
+  locally). 4000 x 3000 default-effort file, decode to planes: 84.5 ms
+  on one thread (unchanged: one thread keeps the whole-frame path,
+  which retires 1-2 % fewer instructions than the row path), 58.1 /
+  51.9 / 51.0 ms on 2 / 4 / 8; a smooth 12 MP photograph 44.7 ms to
+  26.5 / 17.2 / 15.8 ms; 800 x 533 3.22 ms to 2.25 / 2.03 ms on 2 / 4.
 - `examples/lossy_ladder.rs`: quality x effort x threads table of
   encode time, bytes, PSNR and SSIM for a raw RGB file or the built-in
-  synthetic picture; can keep every file and the source for other
-  tools.
+  synthetic picture; keeps every file and the source for other tools,
+  and measures a file any encoder wrote from the same source.
+  `examples/decode_planes.rs`: a file's native planes as this decoder
+  reconstructs them, for sample-exact comparison with other decoders,
+  and decode timings per thread budget.
 - **The lossy encode uses the thread budget.** `EncodeOptions::threads`
   (and the registry encoders' budget) now reaches the RGB to Y′CbCr
   conversion (bands of row pairs) and the VP8 key-frame encode
