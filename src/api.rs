@@ -54,9 +54,11 @@ pub struct DecodeOptions {
     /// from its bitstream.
     pub strict: bool,
     /// Threads a decode may use: with two or more, the `ALPH` plane of a
-    /// lossy picture is decoded next to its `VP8 ` frame. `1` (the
-    /// default) decodes on the calling thread only; `0` means the host's
-    /// available parallelism. The pixels are the same for every value.
+    /// lossy picture is decoded next to its `VP8 ` frame, and the frame
+    /// itself (token rows, reconstruction rows, loop filter) runs on
+    /// what is left of the budget. `1` (the default) decodes on the
+    /// calling thread only; `0` means the host's available parallelism.
+    /// The pixels are the same for every value.
     pub threads: usize,
 }
 
@@ -724,8 +726,16 @@ fn decode_bitstream(
                         .spawn_scoped(scope, move || alph::decode_alpha(payload, w, h))
                         .ok()
                 });
-                let frame =
-                    oxideav_vp8::decode_vp8_with_max_pixels(chunk.bitstream(), opts.pixel_cap());
+                // The rest of the budget goes to the VP8 frame, which
+                // is decoded a macroblock row at a time (a row's
+                // coefficients are dropped once it is reconstructed).
+                let vp8_threads = opts.worker_budget() - usize::from(job.is_some());
+                let frame = oxideav_vp8::decode_vp8_with_options(
+                    chunk.bitstream(),
+                    &oxideav_vp8::Vp8DecodeOptions::new()
+                        .with_threads(vp8_threads)
+                        .with_max_pixels_per_frame(opts.pixel_cap()),
+                );
                 let alpha =
                     job.map(|job| job.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
                 (frame, alpha)

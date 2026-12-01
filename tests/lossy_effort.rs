@@ -333,3 +333,40 @@ fn threaded_decode_matches_the_serial_decode() {
         assert_eq!(serial_error.to_string(), threaded_error.to_string());
     }
 }
+
+/// The decode thread budget reaches the `VP8 ` frame itself (token rows,
+/// reconstruction rows and the §15 loop filter): the planes of an opaque
+/// picture are the same at every budget, for an unfiltered file (method
+/// 2) and for filtered ones (the default, and method 6), and a truncated
+/// file fails the same way.
+#[test]
+fn threaded_vp8_decode_matches_the_serial_decode() {
+    let (w, h) = (331u32, 250u32);
+    let rgba = common::photo_rgba(w, h);
+    for method in [2u8, 4, 6] {
+        let opts = EncodeOptions::default()
+            .with_quality(70.0)
+            .with_method(method);
+        let file = encode_rgba8(w, h, &rgba, &opts).expect("encode");
+        let serial = decode(&file).expect("decode");
+        assert_eq!(serial.format, oxideav_webp::PixelFormat::Yuv420P);
+        for threads in [2usize, 3, 8, 0] {
+            let threaded = decode_with(&file, &DecodeOptions::default().with_threads(threads))
+                .expect("threaded decode");
+            assert!(threaded == serial, "method {method}, {threads} threads");
+        }
+        let cut = &file[..file.len() * 2 / 3];
+        let serial_cut = decode(cut).map(|image| image.planes);
+        let threaded_cut =
+            decode_with(cut, &DecodeOptions::default().with_threads(4)).map(|image| image.planes);
+        match (serial_cut, threaded_cut) {
+            (Ok(a), Ok(b)) => assert!(a == b, "method {method}: truncated file planes"),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            (a, b) => panic!(
+                "method {method}: truncated file decodes on one budget only ({} / {})",
+                a.is_ok(),
+                b.is_ok()
+            ),
+        }
+    }
+}

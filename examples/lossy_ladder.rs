@@ -20,6 +20,9 @@
 //! * `--out DIR` — keep every file as `DIR/q<Q>_e<E>.webp`, plus the
 //!   source as `DIR/source.ppm` (or `source.pam` with `--alpha`) for
 //!   other tools.
+//! * `--measure FILE.webp` — instead of encoding, decode that file
+//!   (written by any encoder from the same source) and print its size,
+//!   PSNR and SSIM.
 //!
 //! PSNR is over the R, G and B samples of the decoded file
 //! (`decode_rgba8`) against the source. SSIM is the mean structural
@@ -259,6 +262,24 @@ fn main() {
         let mut file = header.into_bytes();
         file.extend_from_slice(&pixels);
         std::fs::write(format!("{dir}/{name}"), file).expect("write source");
+    }
+
+    if let Some(path) = value("--measure") {
+        let file = std::fs::read(path).expect("read --measure");
+        let decoded = decode_rgba8(&file).expect("decode");
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        println!(
+            "{path}: {} bytes, PSNR {:.2} dB, SSIM {:.4}",
+            file.len(),
+            psnr_rgb(&pixels, step, &decoded.data, 4),
+            ssim(
+                &source_luma,
+                &luma(&decoded.data, 4),
+                width as usize,
+                height as usize
+            )
+        );
+        return;
     }
 
     let mut head = vec!["quality".to_string(), "effort".to_string()];

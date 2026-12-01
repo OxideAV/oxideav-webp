@@ -2,7 +2,8 @@
 //! comparing this decoder with other tools sample for sample.
 //!
 //! ```text
-//! cargo run --release --example decode_planes -- in.webp out.yuv [out.alpha] [--runs N]
+//! cargo run --release --example decode_planes -- \
+//!     in.webp out.yuv [out.alpha [out.rgba]] [--runs N]
 //! ```
 //!
 //! A lossy file writes its 4:2:0 planes tightly packed, Y then Cb then
@@ -10,7 +11,8 @@
 //! conversion or chroma upsampling is involved, so two conforming
 //! decoders must write identical files. A lossless file writes packed
 //! RGB. The alpha plane (`W * H` bytes, `0xff` where the file has none)
-//! goes to the third argument when given. With `--runs N` the decode is
+//! goes to the third argument when given, and the picture converted to
+//! packed RGBA (`to_rgba8`) to the fourth. With `--runs N` the decode is
 //! repeated and the smallest wall-clock time printed.
 
 use std::time::Instant;
@@ -27,7 +29,7 @@ fn main() {
         .unwrap_or(1);
     let paths: Vec<&String> = args.iter().take_while(|a| !a.starts_with("--")).collect();
     let [input, output, rest @ ..] = paths.as_slice() else {
-        eprintln!("usage: decode_planes in.webp out.yuv [out.alpha] [--runs N]");
+        eprintln!("usage: decode_planes in.webp out.yuv [out.alpha [out.rgba]] [--runs N]");
         std::process::exit(2);
     };
     let file = std::fs::read(input).expect("read input");
@@ -71,6 +73,9 @@ fn main() {
     std::fs::write(output, &colour).expect("write planes");
     if let Some(alpha_path) = rest.first() {
         std::fs::write(alpha_path, &alpha).expect("write alpha");
+    }
+    if let Some(rgba_path) = rest.get(1) {
+        std::fs::write(rgba_path, image.to_rgba8()).expect("write rgba");
     }
     println!(
         "{w}x{h} {:?} {} bytes decoded in {best:.2} ms (smallest of {runs})",
