@@ -213,7 +213,7 @@ pub mod bit_reader {
 }
 
 /// `oxideav_webp::vp8l::huffman` — re-export of the §6.2 prefix-code
-/// reader plus the high-level [`super::HuffmanGroup`] handle.
+/// reader plus the high-level `super::HuffmanGroup` handle.
 pub mod huffman {
     pub use super::HuffmanGroup;
     pub use crate::vp8l_prefix::{PrefixCode, PrefixError};
@@ -234,7 +234,7 @@ pub mod transform {
 /// Returns the coarse published [`crate::WebpError`] (not the rich
 /// internal `EncodeError`) so the contract `Result<Vec<u8>, WebpError>`
 /// shape resolves. The richer error is reachable via the
-/// [`EncodeError`] re-export on this module.
+/// [`EncodeError`](crate::vp8l::encoder::EncodeError) re-export on this module.
 pub mod encoder {
     pub use crate::encode_vp8l_argb;
     pub use crate::vp8l_encode::EncodeError;

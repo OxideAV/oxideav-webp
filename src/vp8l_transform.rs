@@ -513,7 +513,7 @@ pub fn inverse_color(
 /// byte into both the red lane (bits 16..24) and the blue lane (bits
 /// 0..8) gives a single SWAR mask `0x00gg00gg`; one masked add into
 /// the original ARGB pixel, with carry suppressed by the same
-/// odd/even lane split as [`add_pred`], lands the new red + blue
+/// odd/even lane split as `add_pred`, lands the new red + blue
 /// bytes in one shot while leaving alpha and green untouched. The
 /// emitted bytes are identical to the per-channel `u8::wrapping_add`
 /// loop.

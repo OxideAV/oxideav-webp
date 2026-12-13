@@ -73,7 +73,7 @@
 //!
 //! As of round 119, [`encode_argb_literals`] runs an optional §5.2.2
 //! backward-reference pass before emitting the image data. A hash-chain
-//! matcher ([`Lz77Matcher`]) finds repeated pixel runs; each run of
+//! matcher (`Lz77Matcher`) finds repeated pixel runs; each run of
 //! `length >= MIN_MATCH` pixels at scan-line distance `D` is emitted as a
 //! §5.2.2 *length + distance code* pair instead of `length` separate ARGB
 //! literals, compressing repetitive images. The match's length is encoded
@@ -116,7 +116,7 @@
 //! `(L_a, _)` at `pos`, the encoder also probes `pos + 1`, `pos + 2`,
 //! and `pos + 3` (the round-158 depth-3 contract), and then — only
 //! when the running best across those four positions is still shorter
-//! than [`DEPTH4_GUARD_THRESHOLD`] — also probes `pos + 4`. Whichever
+//! than `DEPTH4_GUARD_THRESHOLD` — also probes `pos + 4`. Whichever
 //! of the candidate start positions yields the strictly longest match
 //! wins; the pixels skipped to reach the chosen start are emitted as
 //! literals. The depth-4 guard captures the empirical observation
@@ -128,7 +128,7 @@
 //! where the leading match at `pos..=pos + 3` is short. The decoder
 //! output is bit-identical for any input — only the token *partition*
 //! shifts (by up to four pixels) — so round-trips remain bit-exact
-//! under any input. See [`tokenize_lz77_inner`] for the shared
+//! under any input. See `tokenize_lz77_inner` for the shared
 //! `lazy_depth: u32`-toggled implementation (`0` strict-greedy r155
 //! baseline, `1` r156 depth-1, `2` r157 depth-2, `3` r158 depth-3,
 //! `4` r163 guarded depth-4, now the production default).
@@ -153,7 +153,7 @@
 //! are unchanged on tie-equal swaps (the cost was already minimal),
 //! so decoded pixels stay bit-identical. As of round 160 the
 //! chooser also evaluates a **slack-cost variant** of the
-//! tie-break — see [`pick_block_mode_with_hint_slack`] — that
+//! tie-break — see `pick_block_mode_with_hint_slack` — that
 //! accepts the preferred neighbour mode at a small additive
 //! `slack` budget above the otherwise-best cost, trading a small
 //! residual increase for a strict drop in the sub-image's symbol
@@ -193,7 +193,7 @@
 //! across channels: `red_residual` depends only on `green_to_red`,
 //! `blue_residual` depends additively on `(green_to_blue,
 //! red_to_blue)`, so the three axes can be optimised independently
-//! over a small candidate grid (see [`CTE_AXIS_CANDIDATES`]). The
+//! over a small candidate grid (see `CTE_AXIS_CANDIDATES`). The
 //! sub-resolution color image is written as a §7.2
 //! `color-image = 3BIT entropy-coded-image` (re-using
 //! `write_entropy_coded_image_literals`) and the per-pixel residuals
