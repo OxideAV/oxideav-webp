@@ -43,7 +43,7 @@
 //!   [`DecodeOptions`], [`PixelFormat`], [`WebpError`] / [`Error`] — the
 //!   contract types.
 //!
-//! With the default `registry` feature, [`register`] installs the
+//! With the default `registry` feature, `register` installs the
 //! framework decoder / encoders into an `oxideav_core::RuntimeContext`;
 //! the framework path is a thin adapter over the functions above.
 //!

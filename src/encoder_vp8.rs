@@ -4,12 +4,17 @@
 //!
 //! Per the published 0.1.2 surface, this module exposes:
 //!
-//! * [`make_encoder`], [`make_encoder_with_quality`],
-//!   [`make_encoder_with_qindex`],
-//!   [`make_encoder_with_qindex_and_freq_deltas`],
-//!   [`make_encoder_with_quality_and_freq_deltas`] — `Box<dyn Encoder>`
-//!   factories. Gated behind the default-on `registry` feature because
-//!   the framework `Encoder` trait lives in `oxideav-core`.
+#![cfg_attr(
+    feature = "registry",
+    doc = r#"
+* [`make_encoder`], [`make_encoder_with_quality`],
+  [`make_encoder_with_qindex`],
+  [`make_encoder_with_qindex_and_freq_deltas`],
+  [`make_encoder_with_quality_and_freq_deltas`] — `Box<dyn Encoder>`
+  factories. Gated behind the default-on `registry` feature because
+  the framework `Encoder` trait lives in `oxideav-core`.
+"#
+)]
 //! * [`Vp8FreqDeltas`] — the 5-field i8 per-band quantiser-delta
 //!   record (`y_dc_delta`, `y2_dc_delta`, `y2_ac_delta`, `uv_dc_delta`,
 //!   `uv_ac_delta`). Each on-disk field is a 5-bit signed-magnitude
@@ -18,19 +23,24 @@
 //!   `round((100 - quality) * 1.27)`, clamped to `0..=127`; NaN
 //!   collapses to `127`. Standalone (no `oxideav-core` dependency).
 //!
-//! * [`WebpVp8EncoderOptions`], [`make_encoder_with_options`],
-//!   [`make_encoder_from_param_options`] — the typed options of the
-//!   registered `webp_vp8` encoder (`effort`, `threads`, `qindex`,
-//!   `quality`, `alpha_effort`) and the factories that take them.
+#![cfg_attr(
+    feature = "registry",
+    doc = r#"
+* [`WebpVp8EncoderOptions`], [`make_encoder_with_options`],
+  [`make_encoder_from_param_options`] — the typed options of the
+  registered `webp_vp8` encoder (`effort`, `threads`, `qindex`,
+  `quality`, `alpha_effort`) and the factories that take them.
+"#
+)]
 //! * [`Vp8LossyEncoder`] — the same encoder with a direct constructor,
 //!   no framework types.
 //!
 //! Every door ends in one implementation: the key frame is encoded by
 //! `oxideav-vp8` from the caller's 4:2:0 planes, read in place, and
 //! wrapped in the §2.5 simple-lossy `RIFF` / `WEBP` layout so the output
-//! decodes back through [`crate::decode_all`]. The `_freq_deltas`
-//! variants accept a [`Vp8FreqDeltas`] record for signature
-//! compatibility and encode as the matching no-deltas factory does.
+//! decodes back through [`crate::decode_all`]. Enable `registry` for
+//! the framework factories. The `_freq_deltas` variants accept
+//! [`Vp8FreqDeltas`] and encode like the matching no-deltas factory.
 
 use crate::WebpError;
 
@@ -42,7 +52,7 @@ use crate::WebpError;
 /// Each on-disk field is a 5-bit signed-magnitude number — 4 magnitude
 /// bits plus a sign bit — clamped to `[-15, 15]` by the bitstream
 /// format. The Rust struct keeps the values as plain `i8` for ease of
-/// use; consumers that bypass [`make_encoder_with_qindex_and_freq_deltas`]
+/// use; consumers that bypass `make_encoder_with_qindex_and_freq_deltas`
 /// and emit the on-disk bits themselves are responsible for the clamp.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Vp8FreqDeltas {
@@ -84,7 +94,7 @@ pub fn quality_to_qindex(quality: f32) -> u8 {
 const MAX_VP8_DIMENSION: u32 = 0x3FFF;
 
 /// Lossy (`VP8 `) still encoder with a direct constructor: the keyframe
-/// encoder the [`make_encoder_with_qindex`] family wraps, built without
+/// encoder the `make_encoder_with_qindex` family wraps, built without
 /// the `registry` feature or a framework `Encoder`.
 ///
 /// [`encode_yuv420`](Self::encode_yuv420) reads a 4:2:0 picture's planes
@@ -116,7 +126,7 @@ pub struct Vp8LossyEncoder {
 impl Vp8LossyEncoder {
     /// An encoder at WebP `quality` (`0.0..=100.0`), projected onto the VP8
     /// quantiser index with [`quality_to_qindex`], as
-    /// [`make_encoder_with_quality`] does.
+    /// `make_encoder_with_quality` does.
     pub fn with_quality(quality: f32) -> Self {
         Self::with_qindex(quality_to_qindex(quality))
     }
