@@ -250,3 +250,11 @@ harness = false
 [[bench]]
 name = "still_matrix"
 harness = false
+
+# The registry animation paths with and without the per-frame
+# `image-layer` record: demux + decode (composited / raw layers) and
+# encode + mux (full frames / layers).
+[[bench]]
+name = "layer_carriage"
+harness = false
+required-features = ["registry"]
