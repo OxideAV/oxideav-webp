@@ -202,12 +202,95 @@ pub fn decode_webp_to_frame(
 
 // ───────────────────────── Decoder + factory ─────────────────────────────
 
+/// Typed options of the registered decoders — the struct behind the
+/// `CodecParameters::options` bag [`make_decoder`] reads, and the
+/// argument of [`make_decoder_with_options`].
+///
+/// | key | kind | default | meaning |
+/// |---|---|---|---|
+/// | `layers` | bool | `false` | an animation stream's frames come out as the file stores them — each `ANMF` rectangle as its own `Rgba` picture with an `image-layer` record (offset, own size, disposal, blending; see [`crate::layer`]) — instead of composited canvases |
+///
+/// The option changes nothing for a still, nor for a decoder fed whole
+/// files (no [`crate::container_registry`] `extradata` record).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebpDecoderOptions {
+    /// Hand out an animation's own rectangles with their layer record.
+    pub layers: bool,
+}
+
+impl WebpDecoderOptions {
+    /// The defaults (see the table on the type).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set `layers`.
+    pub fn with_layers(mut self, layers: bool) -> Self {
+        self.layers = layers;
+        self
+    }
+
+    /// The options a `CodecParameters::options` bag states. Keys other
+    /// than the ones in the table are left alone (the decoder never
+    /// refused them); a value that is not a boolean is an error.
+    pub fn from_params(params: &CodecParameters) -> oxideav_core::Result<Self> {
+        let mut out = Self::default();
+        if let Some(raw) = params.options.get("layers") {
+            out.layers = match raw {
+                "true" | "1" | "yes" | "on" => true,
+                "false" | "0" | "no" | "off" => false,
+                other => {
+                    return Err(CoreError::invalid(format!(
+                        "webp decoder: option 'layers' expects bool, got {other:?}"
+                    )));
+                }
+            };
+        }
+        Ok(out)
+    }
+}
+
+impl oxideav_core::CodecOptionsStruct for WebpDecoderOptions {
+    const SCHEMA: &'static [oxideav_core::OptionField] = &[oxideav_core::OptionField {
+        name: "layers",
+        kind: oxideav_core::OptionKind::Bool,
+        default: oxideav_core::OptionValue::Bool(false),
+        help: "animation frames as stored: each rectangle with its image-layer record, not composited",
+    }];
+
+    fn apply(&mut self, key: &str, value: &oxideav_core::OptionValue) -> oxideav_core::Result<()> {
+        match key {
+            "layers" => self.layers = value.as_bool()?,
+            other => {
+                return Err(CoreError::invalid(format!(
+                    "webp decoder: unknown option '{other}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Factory for the `Decoder` trait impl — installed in the codec registry
 /// under all three ids. `params.extradata` selects the packetisation
-/// (see [`WebpDecoder::from_params`]) and `params.limits` tighten the
-/// decode limits.
+/// (see [`WebpDecoder::from_params`]), `params.limits` tighten the
+/// decode limits and `params.options` carry the [`WebpDecoderOptions`].
 pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
-    Ok(Box::new(WebpDecoder::from_params(params)))
+    let options = WebpDecoderOptions::from_params(params)?;
+    make_decoder_with_options(params, &options)
+}
+
+/// Build the decoder from typed [`WebpDecoderOptions`] — the direct
+/// twin of the registered factory (the options bag of `params` is not
+/// read).
+pub fn make_decoder_with_options(
+    params: &CodecParameters,
+    options: &WebpDecoderOptions,
+) -> oxideav_core::Result<Box<dyn Decoder>> {
+    Ok(Box::new(
+        WebpDecoder::from_params(params).with_layers(options.layers),
+    ))
 }
 
 /// WebP [`Decoder`] trait impl: one complete `RIFF/WEBP` file per packet.
@@ -219,7 +302,10 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
 ///   demuxer's layout, announced in `extradata`): every packet is a
 ///   one-frame animated file whose `ANMF` is composited onto a canvas
 ///   that persists across packets, so the sequence of frames equals
-///   [`crate::decode_all`] of the original file (`Rgba`, sRGB).
+///   [`crate::decode_all`] of the original file (`Rgba`, sRGB). With
+///   [`WebpDecoderOptions::layers`] the frames are not composited: each
+///   is the `ANMF` rectangle's own pixels with its layer record (see
+///   [`crate::layer`]).
 ///
 /// The decoder refreshes `width` / `height` / `pixel_format` on its
 /// [`CodecParameters`] after every decode — see [`Self::params`].
@@ -232,12 +318,16 @@ pub struct WebpDecoder {
     pending: Option<Packet>,
     queued: VecDeque<Frame>,
     anim: Option<AnimState>,
+    /// Hand out an animation's rectangles, not composited canvases.
+    layers: bool,
     eof: bool,
 }
 
 /// Per-frame animation state (see [`WebpDecoder`]).
 struct AnimState {
     compositor: Option<crate::api::AnimCompositor>,
+    /// Layer mode: the stream's canvas, from the first packet.
+    layer_canvas: Option<(u32, u32)>,
 }
 
 impl std::fmt::Debug for AnimState {
@@ -271,15 +361,25 @@ impl WebpDecoder {
             pending: None,
             queued: VecDeque::new(),
             anim: None,
+            layers: false,
             eof: false,
         }
+    }
+
+    /// Set [`WebpDecoderOptions::layers`]: an animation stream's frames
+    /// come out as the file's own rectangles, each with its layer
+    /// record, instead of composited canvases.
+    pub fn with_layers(mut self, layers: bool) -> Self {
+        self.layers = layers;
+        self
     }
 
     /// A decoder for the stream `params` describe: the
     /// [`crate::container_registry`] `extradata` record selects
     /// whole-file or per-frame animation packets, and `params.limits`
     /// (`max_pixels_per_frame`, `max_alloc_bytes_per_frame`) tighten the
-    /// [`DecodeOptions`] limits (never loosen them).
+    /// [`DecodeOptions`] limits (never loosen them). The options bag is
+    /// not read here: see [`make_decoder`] / [`Self::with_layers`].
     pub fn from_params(params: &CodecParameters) -> Self {
         let limits = &params.limits;
         let mut opts = DecodeOptions::default();
@@ -294,7 +394,10 @@ impl WebpDecoder {
         );
         let mut dec = Self::with_options(params.clone(), opts);
         if crate::container_registry::is_animation_stream(params) {
-            dec.anim = Some(AnimState { compositor: None });
+            dec.anim = Some(AnimState {
+                compositor: None,
+                layer_canvas: None,
+            });
         }
         dec
     }
@@ -314,6 +417,17 @@ impl WebpDecoder {
         let Some(state) = self.anim.as_mut() else {
             unreachable!("decode_animation_packet is only called in animation mode");
         };
+        if self.layers {
+            return Self::decode_layer_packet(
+                state,
+                &mut self.params,
+                &mut self.queued,
+                &self.opts,
+                packet,
+                &c,
+                &hdr,
+            );
+        }
         if state.compositor.is_none() {
             state.compositor = Some(crate::api::AnimCompositor::new(&hdr, &anim, &self.opts)?);
         }
@@ -345,6 +459,71 @@ impl WebpDecoder {
             }
             .with_color_signal(color);
             self.queued.push_back(Frame::Video(vf));
+        }
+        Ok(())
+    }
+
+    /// Layer mode of the animation-packets path: queue this packet's
+    /// `ANMF` frame(s) as their own `Rgba` rectangles, each with its
+    /// layer record. No canvas is kept; the canvas checks are the ones
+    /// the compositor applies.
+    fn decode_layer_packet(
+        state: &mut AnimState,
+        params: &mut CodecParameters,
+        queued: &mut VecDeque<Frame>,
+        opts: &DecodeOptions,
+        packet: &Packet,
+        c: &crate::container::WebpContainer,
+        hdr: &crate::vp8x::Vp8xHeader,
+    ) -> oxideav_core::Result<()> {
+        let canvas = (hdr.canvas_width, hdr.canvas_height);
+        match state.layer_canvas {
+            None => {
+                if canvas.0 > crate::MAX_DIMENSION || canvas.1 > crate::MAX_DIMENSION {
+                    return Err(CoreError::invalid(format!(
+                        "oxideav-webp decoder: animation canvas {}x{} exceeds the {} frame ceiling",
+                        canvas.0,
+                        canvas.1,
+                        crate::MAX_DIMENSION
+                    )));
+                }
+                opts.check_dimensions(canvas.0, canvas.1)?;
+                state.layer_canvas = Some(canvas);
+            }
+            Some(first) if first != canvas => {
+                return Err(CoreError::invalid(format!(
+                    "oxideav-webp decoder: packet canvas {}x{} differs from the stream's {}x{}",
+                    canvas.0, canvas.1, first.0, first.1
+                )));
+            }
+            Some(_) => {}
+        }
+        let color: ColorSignal = ColorInfo::srgb().into();
+        let bytes = &packet.data;
+        for anmf in c.chunks_with_fourcc(crate::container::fourcc::ANMF) {
+            let (header, width, height, rgba) =
+                crate::api::decode_anmf(anmf.payload(bytes), canvas.0, canvas.1, opts)?;
+            params.width = Some(canvas.0);
+            params.height = Some(canvas.1);
+            params.pixel_format = Some(PixelFormat::Rgba);
+            let record = crate::layer::LayerRecord::of_anmf(
+                header.x,
+                header.y,
+                width,
+                height,
+                header.blend,
+                header.dispose,
+            );
+            let vf = VideoFrame {
+                pts: packet.pts,
+                planes: vec![VideoPlane {
+                    stride: width as usize * 4,
+                    data: rgba,
+                }],
+            }
+            .with_color_signal(color)
+            .with_blob(record.to_blob());
+            queued.push_back(Frame::Video(vf));
         }
         Ok(())
     }
@@ -406,6 +585,7 @@ impl Decoder for WebpDecoder {
         self.eof = false;
         if let Some(state) = self.anim.as_mut() {
             state.compositor = None;
+            state.layer_canvas = None;
         }
         Ok(())
     }
@@ -422,6 +602,8 @@ impl Decoder for WebpDecoder {
 /// |---|---|---|---|
 /// | `effort` | u32 | `4` | search effort `0` (fastest) ..= `6` (exhaustive, smallest); every level is exactly lossless — see [`EncodeOptions::with_method`] |
 /// | `threads` | u32 | `0` | thread budget; `0` follows the `ExecutionContext` (serial when none is announced) |
+/// | `loop_count` | string | unset | number of plays `0..=65535`, `0` = forever; the muxer reads the same key from the same parameters, the encoder writes it in the `ANIM` chunk of the frames that carry a layer record (see [`crate::layer`]) |
+/// | `background_color` | string | unset | `#rrggbbaa` / `#rrggbb`; as `loop_count`, and the colour a layer disposed to the background leaves |
 ///
 /// The output bytes never depend on `threads`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +613,10 @@ pub struct WebpVp8lEncoderOptions {
     pub effort: u8,
     /// Thread budget; `0` follows the announced `ExecutionContext`.
     pub threads: usize,
+    /// Plays of the animation, `0` = forever; `None` = not stated.
+    pub loop_count: Option<u16>,
+    /// Background colour, straight RGBA; `None` = not stated.
+    pub background_rgba: Option<[u8; 4]>,
 }
 
 impl Default for WebpVp8lEncoderOptions {
@@ -438,6 +624,8 @@ impl Default for WebpVp8lEncoderOptions {
         Self {
             effort: crate::vp8l_encode::DEFAULT_LOSSLESS_METHOD,
             threads: 0,
+            loop_count: None,
+            background_rgba: None,
         }
     }
 }
@@ -459,6 +647,47 @@ impl WebpVp8lEncoderOptions {
         self.threads = threads;
         self
     }
+
+    /// Set `loop_count` (plays, `0` = forever).
+    pub fn with_loop_count(mut self, loop_count: Option<u16>) -> Self {
+        self.loop_count = loop_count;
+        self
+    }
+
+    /// Set `background_color` (straight RGBA).
+    pub fn with_background_rgba(mut self, rgba: Option<[u8; 4]>) -> Self {
+        self.background_rgba = rgba;
+        self
+    }
+}
+
+/// The `loop_count` / `background_color` keys both encoders and the
+/// muxer read from one options bag: an empty value is "not stated".
+pub(crate) fn apply_animation_option(
+    who: &str,
+    key: &str,
+    value: &oxideav_core::OptionValue,
+    loop_count: &mut Option<u16>,
+    background_rgba: &mut Option<[u8; 4]>,
+) -> oxideav_core::Result<()> {
+    let raw = value.as_str()?;
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if key == "loop_count" {
+        *loop_count = Some(crate::layer::parse_loop_count(raw).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "{who}: option `loop_count` got {raw:?}; expected 0..=65535"
+            ))
+        })?);
+    } else {
+        *background_rgba = Some(crate::layer::parse_background(raw).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "{who}: option `background_color` got {raw:?}; expected #RRGGBBAA"
+            ))
+        })?);
+    }
+    Ok(())
 }
 
 impl oxideav_core::CodecOptionsStruct for WebpVp8lEncoderOptions {
@@ -481,13 +710,13 @@ impl oxideav_core::CodecOptionsStruct for WebpVp8lEncoderOptions {
             name: "loop_count",
             kind: oxideav_core::OptionKind::String,
             default: oxideav_core::OptionValue::String(String::new()),
-            help: "read by the webp muxer from the same stream parameters; the encoder ignores it",
+            help: "plays of the animation (0 = forever): read by the webp muxer from the same stream parameters, and written by the encoder with frames that carry a layer record",
         },
         oxideav_core::OptionField {
             name: "background_color",
             kind: oxideav_core::OptionKind::String,
             default: oxideav_core::OptionValue::String(String::new()),
-            help: "read by the webp muxer from the same stream parameters; the encoder ignores it",
+            help: "#rrggbbaa background: read by the webp muxer from the same stream parameters, and used by the encoder for frames that carry a layer record",
         },
     ];
 
@@ -505,7 +734,13 @@ impl oxideav_core::CodecOptionsStruct for WebpVp8lEncoderOptions {
             }
             "threads" => self.threads = value.as_u32()? as usize,
             // The muxer's keys ride in the same options bag.
-            "loop_count" | "background_color" => {}
+            "loop_count" | "background_color" => apply_animation_option(
+                "webp_vp8l encoder",
+                key,
+                value,
+                &mut self.loop_count,
+                &mut self.background_rgba,
+            )?,
             other => {
                 return Err(CoreError::invalid(format!(
                     "webp_vp8l encoder: unknown option '{other}'"
@@ -591,12 +826,19 @@ fn build_vp8l_encoder(
         effort: options.effort,
         option_threads: options.threads,
         context_threads: 1,
+        loop_count: options.loop_count.unwrap_or(0),
+        background_rgba: options.background_rgba.unwrap_or([0; 4]),
+        frames_sent: 0,
+        layers: None,
     }))
 }
 
 /// WebP VP8L (lossless) [`Encoder`] trait impl: one frame in → one
 /// `.webp` packet out, auto-promoting to the `VP8X` layout when the frame
-/// carries alpha or the encoder holds metadata.
+/// carries alpha or the encoder holds metadata. A frame that carries an
+/// `image-layer` record is coded at the record's size and comes out as a
+/// one-frame animated file placed on the stream's canvas (see
+/// [`crate::layer`]).
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct WebpVp8lEncoder {
@@ -614,6 +856,86 @@ pub struct WebpVp8lEncoder {
     /// Worker budget from [`Encoder::set_execution_context`]; serial
     /// until the framework grants more.
     context_threads: usize,
+    /// `ANIM` fields of layered packets (from the options).
+    loop_count: u16,
+    background_rgba: [u8; 4],
+    /// Frames accepted so far.
+    frames_sent: u64,
+    /// Layer state, from the first frame that carries a record.
+    layers: Option<crate::layer::LayerWriter>,
+}
+
+impl WebpVp8lEncoder {
+    /// Code one layer: the frame's own plane at the record's size when
+    /// an `ANMF` stores it directly, else the canvas rectangle that
+    /// plays the same.
+    fn encode_layer(
+        &mut self,
+        record: &crate::layer::LayerRecord,
+        plane: &VideoPlane,
+        bpp: usize,
+        opts: &EncodeOptions,
+    ) -> oxideav_core::Result<(Vec<u8>, bool)> {
+        let from_start = self.frames_sent == 0;
+        let (canvas_w, canvas_h) = (self.width, self.height);
+        let (background, loop_count) = (self.background_rgba, self.loop_count);
+        let writer = self.layers.get_or_insert_with(|| {
+            crate::layer::LayerWriter::new(canvas_w, canvas_h, background, loop_count, from_start)
+        });
+        let plan = writer.plan(record, || {
+            packed_rows_to_rgba(record.width, record.height, &plane.data, plane.stride, bpp)
+        })?;
+        let still = match &plan.pixels {
+            None => crate::api::encode_packed(
+                record.width,
+                record.height,
+                &plane.data,
+                plane.stride,
+                bpp,
+                &self.metadata,
+                opts,
+            )?,
+            Some((w, h, rgba)) => {
+                crate::api::encode_packed(*w, *h, rgba, *w as usize * 4, 4, &self.metadata, opts)?
+            }
+        };
+        Ok((writer.wrap(&still, &plan)?, plan.keyframe || from_start))
+    }
+}
+
+/// Packed RGB (`bpp` 3) or RGBA (`bpp` 4) rows, `stride` bytes apart, as
+/// packed `Rgba` without row padding (alpha `255` for RGB).
+pub(crate) fn packed_rows_to_rgba(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    stride: usize,
+    bpp: usize,
+) -> Result<Vec<u8>, WebpError> {
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w * bpp;
+    let need = stride
+        .checked_mul(h.saturating_sub(1))
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| WebpError::invalid("plane geometry overflows"))?;
+    if stride < row_bytes || data.len() < need {
+        return Err(WebpError::invalid(format!(
+            "plane 0: {} bytes at stride {stride}, a {width}x{height} layer needs {need}",
+            data.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        let src = &data[row * stride..row * stride + row_bytes];
+        if bpp == 4 {
+            out.extend_from_slice(src);
+        } else {
+            for px in src.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl Encoder for WebpVp8lEncoder {
@@ -645,19 +967,33 @@ impl Encoder for WebpVp8lEncoder {
                 v.image_planes().len()
             )));
         };
-        let bytes = crate::api::encode_packed(
-            self.width,
-            self.height,
-            &plane.data,
-            plane.stride,
-            bpp,
-            &self.metadata,
-            &opts,
-        )?;
+        // A frame with a layer record — or any frame once the stream
+        // is layered — is a rectangle of the canvas; else it is the
+        // canvas, coded as a still.
+        let record = match crate::layer::LayerRecord::of_frame(v)? {
+            Some(record) => Some(record),
+            None => self.layers.as_ref().map(|w| w.full_canvas_record()),
+        };
+        let (bytes, keyframe) = match record {
+            Some(record) => self.encode_layer(&record, plane, bpp, &opts)?,
+            None => (
+                crate::api::encode_packed(
+                    self.width,
+                    self.height,
+                    &plane.data,
+                    plane.stride,
+                    bpp,
+                    &self.metadata,
+                    &opts,
+                )?,
+                true,
+            ),
+        };
+        self.frames_sent += 1;
         let mut pkt = Packet::new(0, TimeBase::new(1, 1000), bytes);
         pkt.pts = v.pts;
         pkt.dts = v.pts;
-        pkt.flags.keyframe = true;
+        pkt.flags.keyframe = keyframe;
         self.pending_out.push_back(pkt);
         Ok(())
     }
@@ -725,6 +1061,7 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
         CodecInfo::new(CodecId::new(CODEC_ID_STR))
             .capabilities(caps)
             .decoder(make_decoder)
+            .decoder_options::<WebpDecoderOptions>()
             .tag(CodecTag::fourcc(b"WEBP")),
     );
 
@@ -732,11 +1069,13 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
         .with_intra_only(true)
         .with_lossless(true)
         .with_max_size(crate::MAX_DIMENSION, crate::MAX_DIMENSION)
-        .with_pixel_formats(vec![PixelFormat::Rgba, PixelFormat::Rgb24]);
+        .with_pixel_formats(vec![PixelFormat::Rgba, PixelFormat::Rgb24])
+        .with_embedded_blob_kind(crate::layer::LayerRecord::blob_kind());
     reg.register(
         CodecInfo::new(CodecId::new(CODEC_ID_VP8L))
             .capabilities(vp8l_caps)
             .decoder(make_decoder)
+            .decoder_options::<WebpDecoderOptions>()
             .encoder(make_encoder_from_param_options)
             .encoder_options::<WebpVp8lEncoderOptions>(),
     );
@@ -744,11 +1083,13 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
     let vp8_caps = CodecCapabilities::video("webp_vp8_sw")
         .with_intra_only(true)
         .with_max_size(crate::MAX_DIMENSION - 1, crate::MAX_DIMENSION - 1)
-        .with_pixel_formats(crate::encoder_vp8::INPUT_FORMATS.to_vec());
+        .with_pixel_formats(crate::encoder_vp8::INPUT_FORMATS.to_vec())
+        .with_embedded_blob_kind(crate::layer::LayerRecord::blob_kind());
     reg.register(
         CodecInfo::new(CodecId::new(crate::CODEC_ID_VP8))
             .capabilities(vp8_caps)
             .decoder(make_decoder)
+            .decoder_options::<WebpDecoderOptions>()
             .encoder(crate::encoder_vp8::make_encoder_from_param_options)
             .encoder_options::<crate::encoder_vp8::WebpVp8EncoderOptions>(),
     );

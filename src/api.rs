@@ -911,58 +911,7 @@ impl AnimCompositor {
         opts: &DecodeOptions,
     ) -> Result<(Vec<u8>, u32), WebpError> {
         let (canvas_w, canvas_h, bg_rgba) = (self.canvas_w, self.canvas_h, self.bg_rgba);
-        let header = anmf::AnmfHeader::parse(payload)?;
-        let frame_data = payload
-            .get(header.frame_data_offset()..)
-            .ok_or_else(|| WebpError::invalid("ANMF frame data truncated"))?;
-
-        // §2.7.1.1 / §2.7.2 Figure 14: the frame data is a flat chunk
-        // list — `VP8L` or `VP8 ` plus an optional `ALPH`. The pixel
-        // dimensions come from the bitstream's own header; the ANMF
-        // width / height govern only the placement rectangle.
-        let kind = if let Some(p) = find_subchunk(frame_data, fourcc::VP8L) {
-            Kind::Lossless(vp8l_chunk::WebpLosslessChunk::from_payload(p)?)
-        } else if let Some(p) = find_subchunk(frame_data, fourcc::VP8) {
-            Kind::Lossy(vp8_chunk::WebpLossyChunk::from_payload(p)?)
-        } else {
-            return Err(WebpError::invalid("ANMF frame without VP8L/VP8 sub-chunk"));
-        };
-        let (sub_w, sub_h) = kind.dims();
-        if opts.strict && (header.width, header.height) != (sub_w, sub_h) {
-            return Err(WebpError::invalid(format!(
-                "ANMF rectangle {}x{} disagrees with frame bitstream {sub_w}x{sub_h}",
-                header.width, header.height
-            )));
-        }
-        opts.check_dimensions(sub_w, sub_h)?;
-        // §2.7.1.1: the frame must fit inside the canvas.
-        let right = header
-            .x
-            .checked_add(sub_w)
-            .ok_or_else(|| WebpError::invalid("ANMF x + width overflows"))?;
-        let bottom = header
-            .y
-            .checked_add(sub_h)
-            .ok_or_else(|| WebpError::invalid("ANMF y + height overflows"))?;
-        if right > canvas_w || bottom > canvas_h {
-            return Err(WebpError::invalid(format!(
-                "ANMF frame {sub_w}x{sub_h} at ({}, {}) overflows the {canvas_w}x{canvas_h} canvas",
-                header.x, header.y
-            )));
-        }
-
-        let alph = find_subchunk(frame_data, fourcc::ALPH);
-        // An unreadable ALPH sub-chunk is tolerated leniently (the frame
-        // stays opaque), refused in strict mode.
-        let sub = match decode_bitstream(kind, alph, opts) {
-            Ok(img) => img,
-            Err(e) if alph.is_some() && !opts.strict => {
-                let _ = e;
-                decode_bitstream(kind, None, opts)?
-            }
-            Err(e) => return Err(e),
-        };
-        let sub_rgba = sub.to_rgba8();
+        let (header, sub_w, sub_h, sub_rgba) = decode_anmf(payload, canvas_w, canvas_h, opts)?;
 
         let canvas = &mut self.canvas;
         if let Some((px, py, pw, ph, anmf::DisposalMethod::Background)) = self.prev_rect {
@@ -981,9 +930,73 @@ impl AnimCompositor {
     }
 }
 
+/// Decode one `ANMF` chunk payload (header + frame data) on a
+/// `canvas_w × canvas_h` canvas to its own pixels: the header, the
+/// bitstream's width and height and the frame as packed `Rgba`, not
+/// composited. The frame must lie inside the canvas.
+pub(crate) fn decode_anmf(
+    payload: &[u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    opts: &DecodeOptions,
+) -> Result<(anmf::AnmfHeader, u32, u32, Vec<u8>), WebpError> {
+    let header = anmf::AnmfHeader::parse(payload)?;
+    let frame_data = payload
+        .get(header.frame_data_offset()..)
+        .ok_or_else(|| WebpError::invalid("ANMF frame data truncated"))?;
+
+    // §2.7.1.1 / §2.7.2 Figure 14: the frame data is a flat chunk
+    // list — `VP8L` or `VP8 ` plus an optional `ALPH`. The pixel
+    // dimensions come from the bitstream's own header; the ANMF
+    // width / height govern only the placement rectangle.
+    let kind = if let Some(p) = find_subchunk(frame_data, fourcc::VP8L) {
+        Kind::Lossless(vp8l_chunk::WebpLosslessChunk::from_payload(p)?)
+    } else if let Some(p) = find_subchunk(frame_data, fourcc::VP8) {
+        Kind::Lossy(vp8_chunk::WebpLossyChunk::from_payload(p)?)
+    } else {
+        return Err(WebpError::invalid("ANMF frame without VP8L/VP8 sub-chunk"));
+    };
+    let (sub_w, sub_h) = kind.dims();
+    if opts.strict && (header.width, header.height) != (sub_w, sub_h) {
+        return Err(WebpError::invalid(format!(
+            "ANMF rectangle {}x{} disagrees with frame bitstream {sub_w}x{sub_h}",
+            header.width, header.height
+        )));
+    }
+    opts.check_dimensions(sub_w, sub_h)?;
+    // §2.7.1.1: the frame must fit inside the canvas.
+    let right = header
+        .x
+        .checked_add(sub_w)
+        .ok_or_else(|| WebpError::invalid("ANMF x + width overflows"))?;
+    let bottom = header
+        .y
+        .checked_add(sub_h)
+        .ok_or_else(|| WebpError::invalid("ANMF y + height overflows"))?;
+    if right > canvas_w || bottom > canvas_h {
+        return Err(WebpError::invalid(format!(
+            "ANMF frame {sub_w}x{sub_h} at ({}, {}) overflows the {canvas_w}x{canvas_h} canvas",
+            header.x, header.y
+        )));
+    }
+
+    let alph = find_subchunk(frame_data, fourcc::ALPH);
+    // An unreadable ALPH sub-chunk is tolerated leniently (the frame
+    // stays opaque), refused in strict mode.
+    let sub = match decode_bitstream(kind, alph, opts) {
+        Ok(img) => img,
+        Err(e) if alph.is_some() && !opts.strict => {
+            let _ = e;
+            decode_bitstream(kind, None, opts)?
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((header, sub_w, sub_h, sub.to_rgba8()))
+}
+
 /// Fill an axis-aligned rectangle of `canvas` with `rgba`. Bounds are
 /// pre-validated by the caller.
-fn fill_canvas_rect(
+pub(crate) fn fill_canvas_rect(
     canvas: &mut [u8],
     canvas_w: u32,
     x: u32,
@@ -1004,7 +1017,7 @@ fn fill_canvas_rect(
 
 /// Copy `src` (flat `w*h*4` RGBA) into `canvas` at `(x, y)` byte-for-byte
 /// (§2.7.1.1 blending method `1`).
-fn blit_rect_overwrite(
+pub(crate) fn blit_rect_overwrite(
     canvas: &mut [u8],
     canvas_w: u32,
     x: u32,
@@ -1026,7 +1039,7 @@ fn blit_rect_overwrite(
 /// Composite `src` over `canvas` at `(x, y)` per the §2.7.1.1
 /// "Alpha-blending" formula (8-bit integer approximation, no gamma
 /// linearisation).
-fn blit_rect_alpha_blend(
+pub(crate) fn blit_rect_alpha_blend(
     canvas: &mut [u8],
     canvas_w: u32,
     x: u32,

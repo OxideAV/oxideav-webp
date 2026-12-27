@@ -369,6 +369,8 @@ use std::collections::VecDeque;
 /// | `qindex` | u32 | `32` | RFC 6386 §9.6 quantiser index `0..=127`, lower is better |
 /// | `alpha_effort` | i32 | `-1` | effort `0..=6` of the alpha plane's coder (`Yuva420P` / `Rgba` input); negative follows `effort` — see [`EncodeOptions::with_alpha_effort`](crate::EncodeOptions::with_alpha_effort) |
 /// | `quality` | f32 | `-1` | `0..=100`, higher is better; when ≥ 0 it replaces `qindex` and also sets the trellis strength, giving the bytes of [`EncodeOptions::with_quality`](crate::EncodeOptions::with_quality) on the same planes |
+/// | `loop_count` | string | unset | number of plays `0..=65535`, `0` = forever; the muxer reads the same key from the same parameters, the encoder writes it in the `ANIM` chunk of the frames that carry a layer record (see [`crate::layer`]) |
+/// | `background_color` | string | unset | `#rrggbbaa` / `#rrggbb`; as `loop_count`, and the colour a layer disposed to the background leaves |
 ///
 /// The output bytes never depend on `threads`.
 #[cfg(feature = "registry")]
@@ -386,6 +388,10 @@ pub struct WebpVp8EncoderOptions {
     /// Effort of the alpha plane's coder, `0..=6`; `None` follows
     /// `effort`.
     pub alpha_effort: Option<u8>,
+    /// Plays of the animation, `0` = forever; `None` = not stated.
+    pub loop_count: Option<u16>,
+    /// Background colour, straight RGBA; `None` = not stated.
+    pub background_rgba: Option<[u8; 4]>,
 }
 
 #[cfg(feature = "registry")]
@@ -397,6 +403,8 @@ impl Default for WebpVp8EncoderOptions {
             qindex: DEFAULT_QINDEX,
             quality: None,
             alpha_effort: None,
+            loop_count: None,
+            background_rgba: None,
         }
     }
 }
@@ -442,6 +450,18 @@ impl WebpVp8EncoderOptions {
         self.alpha_effort = alpha_effort.map(|level| level.min(MAX_EFFORT));
         self
     }
+
+    /// Set `loop_count` (plays, `0` = forever).
+    pub fn with_loop_count(mut self, loop_count: Option<u16>) -> Self {
+        self.loop_count = loop_count;
+        self
+    }
+
+    /// Set `background_color` (straight RGBA).
+    pub fn with_background_rgba(mut self, rgba: Option<[u8; 4]>) -> Self {
+        self.background_rgba = rgba;
+        self
+    }
 }
 
 #[cfg(feature = "registry")]
@@ -481,13 +501,13 @@ impl oxideav_core::CodecOptionsStruct for WebpVp8EncoderOptions {
             name: "loop_count",
             kind: oxideav_core::OptionKind::String,
             default: oxideav_core::OptionValue::String(String::new()),
-            help: "read by the webp muxer from the same stream parameters; the encoder ignores it",
+            help: "plays of the animation (0 = forever): read by the webp muxer from the same stream parameters, and written by the encoder with frames that carry a layer record",
         },
         oxideav_core::OptionField {
             name: "background_color",
             kind: oxideav_core::OptionKind::String,
             default: oxideav_core::OptionValue::String(String::new()),
-            help: "read by the webp muxer from the same stream parameters; the encoder ignores it",
+            help: "#rrggbbaa background: read by the webp muxer from the same stream parameters, and used by the encoder for frames that carry a layer record",
         },
     ];
 
@@ -519,7 +539,13 @@ impl oxideav_core::CodecOptionsStruct for WebpVp8EncoderOptions {
                 self.quality = (q >= 0.0).then_some(q);
             }
             // The muxer's keys ride in the same options bag.
-            "loop_count" | "background_color" => {}
+            "loop_count" | "background_color" => crate::registry::apply_animation_option(
+                "webp_vp8 encoder",
+                key,
+                value,
+                &mut self.loop_count,
+                &mut self.background_rgba,
+            )?,
             other => {
                 return Err(CoreError::invalid(format!(
                     "webp_vp8 encoder: unknown option '{other}'"
@@ -633,6 +659,10 @@ pub fn make_encoder_with_options(
         time_base,
         pending: VecDeque::new(),
         flushed: false,
+        loop_count: options.loop_count.unwrap_or(0),
+        background_rgba: options.background_rgba.unwrap_or([0; 4]),
+        frames_sent: 0,
+        layers: None,
     }))
 }
 
@@ -680,7 +710,9 @@ pub const INPUT_FORMATS: [PixelFormat; 4] = [
 /// packet, encoded from the frame's planes in place — the simple layout
 /// for an opaque picture, `VP8X` + `ALPH` + `VP8 ` for one with alpha (a
 /// `Yuva420P` frame, or an `Rgba` frame with a pixel that is not
-/// opaque).
+/// opaque). A frame that carries an `image-layer` record is coded at the
+/// record's size and comes out as a one-frame animated file placed on
+/// the stream's canvas (see [`crate::layer`]).
 #[cfg(feature = "registry")]
 pub(crate) struct WebpVp8LossyEncoder {
     width: u32,
@@ -697,6 +729,13 @@ pub(crate) struct WebpVp8LossyEncoder {
     time_base: TimeBase,
     pending: VecDeque<Packet>,
     flushed: bool,
+    /// `ANIM` fields of layered packets (from the options).
+    loop_count: u16,
+    background_rgba: [u8; 4],
+    /// Frames accepted so far.
+    frames_sent: u64,
+    /// Layer state, from the first frame that carries a record.
+    layers: Option<crate::layer::LayerWriter>,
 }
 
 #[cfg(feature = "registry")]
@@ -739,6 +778,11 @@ impl WebpVp8LossyEncoder {
                 "webp_vp8 encoder: stream-params size outside 1..={MAX_VP8_DIMENSION} per side"
             )));
         }
+        if (width, height) != (self.width, self.height) {
+            // Another canvas: the layer state starts over.
+            self.layers = None;
+            self.frames_sent = 0;
+        }
         (self.width, self.height, self.format) = (width, height, format);
         if self.output_params.pixel_format.is_some() {
             self.output_params.pixel_format = Some(format);
@@ -747,6 +791,133 @@ impl WebpVp8LossyEncoder {
         self.output_params.height = Some(height);
         Ok(())
     }
+}
+
+/// Code one picture's planes (`format`, `width × height`) to a lossy
+/// still `.webp`.
+#[cfg(feature = "registry")]
+fn encode_frame_planes(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    video: &oxideav_core::VideoFrame,
+    tuning: crate::api::LossyTuning,
+    threads: usize,
+) -> CoreResult<Vec<u8>> {
+    match (format, video.image_planes()) {
+        (PixelFormat::Yuv420P, [y, u, v, ..]) => encode_yuv420_planes(
+            width,
+            height,
+            (&y.data, y.stride),
+            (&u.data, u.stride),
+            (&v.data, v.stride),
+            None,
+            tuning,
+            threads,
+        ),
+        (PixelFormat::Yuva420P, [y, u, v, a, ..]) => encode_yuv420_planes(
+            width,
+            height,
+            (&y.data, y.stride),
+            (&u.data, u.stride),
+            (&v.data, v.stride),
+            Some((&a.data, a.stride)),
+            tuning,
+            threads,
+        ),
+        (PixelFormat::Rgb24, [plane, ..]) => encode_packed_rows(
+            width,
+            height,
+            (&plane.data, plane.stride),
+            3,
+            tuning,
+            threads,
+        ),
+        (PixelFormat::Rgba, [plane, ..]) => encode_packed_rows(
+            width,
+            height,
+            (&plane.data, plane.stride),
+            4,
+            tuning,
+            threads,
+        ),
+        (format, planes) => {
+            return Err(CoreError::invalid(format!(
+                "webp_vp8 encoder: a {format:?} frame cannot have {} plane(s)",
+                planes.len()
+            )));
+        }
+    }
+    .map_err(|e| CoreError::invalid(format!("webp_vp8 encoder: {e}")))
+}
+
+#[cfg(feature = "registry")]
+impl WebpVp8LossyEncoder {
+    /// Code one layer: the frame's own planes at the record's size when
+    /// an `ANMF` stores it directly, else the canvas rectangle that
+    /// plays the same (from packed `Rgba`).
+    fn encode_layer(
+        &mut self,
+        record: &crate::layer::LayerRecord,
+        video: &oxideav_core::VideoFrame,
+        threads: usize,
+    ) -> CoreResult<(Vec<u8>, bool)> {
+        let lossy = |e: WebpError| CoreError::invalid(format!("webp_vp8 encoder: {e}"));
+        let (lw, lh) = (record.width, record.height);
+        let from_start = self.frames_sent == 0;
+        let (canvas_w, canvas_h, format) = (self.width, self.height, self.format);
+        let (background, loop_count) = (self.background_rgba, self.loop_count);
+        let writer = self.layers.get_or_insert_with(|| {
+            crate::layer::LayerWriter::new(canvas_w, canvas_h, background, loop_count, from_start)
+        });
+        let plan = writer
+            .plan(record, || layer_rgba(format, lw, lh, video))
+            .map_err(CoreError::from)?;
+        let still = match &plan.pixels {
+            None => encode_frame_planes(format, lw, lh, video, self.tuning, threads)?,
+            Some((w, h, rgba)) => {
+                encode_packed_rows(*w, *h, (rgba, *w as usize * 4), 4, self.tuning, threads)
+                    .map_err(lossy)?
+            }
+        };
+        let bytes = writer.wrap(&still, &plan).map_err(lossy)?;
+        Ok((bytes, plan.keyframe || from_start))
+    }
+}
+
+/// A layer's planes (`format`, `width × height`) as packed `Rgba`: the
+/// pixels the encoder's canvas is played with.
+#[cfg(feature = "registry")]
+fn layer_rgba(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    video: &oxideav_core::VideoFrame,
+) -> Result<Vec<u8>, WebpError> {
+    let planes = video.image_planes();
+    let bpp = match format {
+        PixelFormat::Rgb24 => 3,
+        PixelFormat::Rgba => 4,
+        _ => 0,
+    };
+    if bpp != 0 {
+        let plane = planes
+            .first()
+            .ok_or_else(|| WebpError::invalid("frame has no plane"))?;
+        return crate::registry::packed_rows_to_rgba(width, height, &plane.data, plane.stride, bpp);
+    }
+    let webp_format = crate::WebpPixelFormat::try_from(format)?;
+    let image = crate::WebpImage::new(
+        width,
+        height,
+        webp_format,
+        planes
+            .iter()
+            .take(webp_format.plane_count())
+            .map(|p| crate::Plane::new(p.stride, p.data.clone()))
+            .collect(),
+    )?;
+    Ok(image.to_rgba8())
 }
 
 #[cfg(feature = "registry")]
@@ -770,56 +941,25 @@ impl Encoder for WebpVp8LossyEncoder {
             n => n,
         };
         let (width, height) = (self.width, self.height);
-        let encoded = match (self.format, video.image_planes()) {
-            (PixelFormat::Yuv420P, [y, u, v, ..]) => encode_yuv420_planes(
-                width,
-                height,
-                (&y.data, y.stride),
-                (&u.data, u.stride),
-                (&v.data, v.stride),
-                None,
-                self.tuning,
-                threads,
-            ),
-            (PixelFormat::Yuva420P, [y, u, v, a, ..]) => encode_yuv420_planes(
-                width,
-                height,
-                (&y.data, y.stride),
-                (&u.data, u.stride),
-                (&v.data, v.stride),
-                Some((&a.data, a.stride)),
-                self.tuning,
-                threads,
-            ),
-            (PixelFormat::Rgb24, [plane, ..]) => encode_packed_rows(
-                width,
-                height,
-                (&plane.data, plane.stride),
-                3,
-                self.tuning,
-                threads,
-            ),
-            (PixelFormat::Rgba, [plane, ..]) => encode_packed_rows(
-                width,
-                height,
-                (&plane.data, plane.stride),
-                4,
-                self.tuning,
-                threads,
-            ),
-            (format, planes) => {
-                return Err(CoreError::invalid(format!(
-                    "webp_vp8 encoder: a {format:?} frame cannot have {} plane(s)",
-                    planes.len()
-                )));
-            }
+        // A frame with a layer record — or any frame once the stream
+        // is layered — is a rectangle of the canvas; else it is the
+        // canvas, coded as a still.
+        let record = match crate::layer::LayerRecord::of_frame(video).map_err(CoreError::from)? {
+            Some(record) => Some(record),
+            None => self.layers.as_ref().map(|w| w.full_canvas_record()),
         };
-        let webp_bytes =
-            encoded.map_err(|e| CoreError::invalid(format!("webp_vp8 encoder: {e}")))?;
+        let (webp_bytes, keyframe) = match record {
+            Some(record) => self.encode_layer(&record, video, threads)?,
+            None => (
+                encode_frame_planes(self.format, width, height, video, self.tuning, threads)?,
+                true,
+            ),
+        };
+        self.frames_sent += 1;
         let mut pkt = Packet::new(0, self.time_base, webp_bytes);
         pkt.pts = video.pts;
         pkt.dts = video.pts;
-        pkt.flags.keyframe = true;
+        pkt.flags.keyframe = keyframe;
         self.pending.push_back(pkt);
         Ok(())
     }

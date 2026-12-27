@@ -33,6 +33,16 @@
 //!
 //! [`Demuxer::metadata`] carries `("loop_count", n)` and
 //! `("background_color", "#RRGGBBAA")` from the `ANIM` chunk.
+//! `loop_count` is the number of **plays**, `0` = forever: the `ANIM`
+//! `Loop Count` field as it is (the convention of the image gateway's
+//! `loop_count` key). `background_color` is the `ANIM` `Background
+//! Color` as straight RGBA.
+//!
+//! With the decoder's `layers` option
+//! ([`crate::registry::WebpDecoderOptions`]) the same packets decode to
+//! the file's own rectangles, each with its `image-layer` record
+//! ([`crate::layer`]), instead of composited canvases; the stream's
+//! `width` / `height` stay the canvas.
 //!
 //! # `extradata`
 //!
@@ -62,10 +72,17 @@
 //! size); every frame must fit. Each packet's `duration` — rescaled from
 //! its `time_base` to milliseconds — becomes its frame's `Frame
 //! Duration` (a packet without one keeps its `ANMF` value, or `0`). The
-//! `ANIM` chunk comes from the first packet's when it has one, else from
-//! the stream's `loop_count` / `background_color` options (`0` = loop
-//! forever and transparent black by default); `ICCP` / `EXIF` / `XMP `
-//! come from the first packet. Because the merge is chunk-level, lossy
+//! `ANIM` fields come, each on its own, from the first source that
+//! states one: [`Muxer::set_metadata`] (`loop_count`,
+//! `background_color` — the two keys [`Muxer::carries_metadata_key`]
+//! answers `true` for), the stream's `loop_count` / `background_color`
+//! options, the first packet's `ANIM` chunk, else `0` (loop forever)
+//! and transparent black. `loop_count` is the number of plays
+//! `0..=65535`, `0` = forever; `background_color` is `#rrggbbaa`,
+//! `#rrggbb` (opaque) or `#rrrrggggbbbbaaaa` (rounded to 8 bits).
+//! `ICCP` / `EXIF` / `XMP ` come from the first packet. Packets of
+//! frames that carried a layer record (see [`crate::layer`]) are
+//! one-frame animations and keep their offset, blending and disposal. Because the merge is chunk-level, lossy
 //! (`webp_vp8`), lossless and mixed frames mux without a pixel being
 //! re-encoded (Layer 1 [`crate::encode_animation`] codes every frame
 //! from RGBA, all lossless or all lossy). `decode_all(mux(frames)) == frames` for full-canvas `Rgba`
@@ -157,12 +174,7 @@ fn parse_container(buf: &[u8]) -> CoreResult<WebpContainer> {
     crate::container::parse(buf).map_err(w)
 }
 
-/// The whole on-disk chunk (`FourCC` + `Size` + payload + pad byte).
-fn raw_chunk<'a>(buf: &'a [u8], c: &WebpChunk) -> &'a [u8] {
-    let start = c.payload_start - 8;
-    let end = (c.payload_end + (c.size as usize & 1)).min(buf.len());
-    &buf[start..end]
-}
+use crate::layer::raw_chunk;
 
 // ---- Demuxer ------------------------------------------------------------
 
@@ -351,25 +363,27 @@ pub fn open_muxer(
         )));
     }
     let loop_count = match s.params.options.get("loop_count") {
-        Some(v) => v.trim().parse::<u16>().map_err(|_| {
+        Some(v) => Some(v.trim().parse::<u16>().map_err(|_| {
             CoreError::invalid(format!(
                 "webp muxer: option `loop_count` got {v:?}; expected 0..=65535"
             ))
-        })?,
-        None => 0,
+        })?),
+        None => None,
     };
     let background_rgba = match s.params.options.get("background_color") {
-        Some(v) => parse_rgba_hex(v).ok_or_else(|| {
+        Some(v) => Some(parse_rgba_hex(v).ok_or_else(|| {
             CoreError::invalid(format!(
                 "webp muxer: option `background_color` got {v:?}; expected #RRGGBBAA"
             ))
-        })?,
-        None => [0, 0, 0, 0],
+        })?),
+        None => None,
     };
     Ok(Box::new(WebpMuxer {
         output,
         loop_count,
         background_rgba,
+        metadata_loop_count: None,
+        metadata_background: None,
         packets: Vec::new(),
         header_written: false,
         trailer_written: false,
@@ -389,8 +403,12 @@ fn parse_rgba_hex(s: &str) -> Option<[u8; 4]> {
 
 struct WebpMuxer {
     output: Box<dyn WriteSeek>,
-    loop_count: u16,
-    background_rgba: [u8; 4],
+    /// The stream options, when they state the field.
+    loop_count: Option<u16>,
+    background_rgba: Option<[u8; 4]>,
+    /// The same fields from `set_metadata`; they come first.
+    metadata_loop_count: Option<u16>,
+    metadata_background: Option<[u8; 4]>,
     packets: Vec<Packet>,
     header_written: bool,
     trailer_written: bool,
@@ -423,11 +441,19 @@ impl Muxer for WebpMuxer {
         if self.trailer_written {
             return Ok(());
         }
+        let anim = AnimFields {
+            loop_count: self.metadata_loop_count.or(self.loop_count),
+            background_rgba: self.metadata_background.or(self.background_rgba),
+        };
         match self.packets.len() {
             0 => return Err(CoreError::invalid("webp muxer: no packets written")),
-            1 => self.output.write_all(&self.packets[0].data)?,
+            // One packet is the file — unless it is an animation frame
+            // and a caller-stated `ANIM` field has to be written into it.
+            1 if !(anim.states_any() && is_animation_packet(&self.packets[0].data)) => {
+                self.output.write_all(&self.packets[0].data)?
+            }
             _ => {
-                let merged = merge_packets(&self.packets, self.loop_count, self.background_rgba)?;
+                let merged = merge_packets(&self.packets, anim)?;
                 self.output.write_all(&merged)?;
             }
         }
@@ -435,6 +461,61 @@ impl Muxer for WebpMuxer {
         self.trailer_written = true;
         Ok(())
     }
+
+    /// Keeps `loop_count` (plays, `0` = forever) and `background_color`
+    /// (`#rrggbbaa`, `#rrggbb` or `#rrrrggggbbbbaaaa`) for the `ANIM`
+    /// chunk of an animated file; other keys are dropped. A value that
+    /// does not parse is an error. A later call replaces the earlier
+    /// set.
+    fn set_metadata(&mut self, metadata: &[(String, String)]) -> CoreResult<()> {
+        let (mut loop_count, mut background) = (None, None);
+        for (key, value) in metadata {
+            match key.as_str() {
+                "loop_count" => {
+                    loop_count = Some(crate::layer::parse_loop_count(value).ok_or_else(|| {
+                        CoreError::invalid(format!(
+                            "webp muxer: metadata `loop_count` got {value:?}; expected 0..=65535"
+                        ))
+                    })?);
+                }
+                "background_color" => {
+                    background = Some(crate::layer::parse_background(value).ok_or_else(|| {
+                        CoreError::invalid(format!(
+                            "webp muxer: metadata `background_color` got {value:?}; expected #RRGGBBAA"
+                        ))
+                    })?);
+                }
+                _ => {}
+            }
+        }
+        self.metadata_loop_count = loop_count;
+        self.metadata_background = background;
+        Ok(())
+    }
+
+    fn carries_metadata_key(&self, key: &str) -> bool {
+        matches!(key, "loop_count" | "background_color")
+    }
+}
+
+/// The `ANIM` fields the caller stated (metadata, else stream options).
+#[derive(Clone, Copy)]
+struct AnimFields {
+    loop_count: Option<u16>,
+    background_rgba: Option<[u8; 4]>,
+}
+
+impl AnimFields {
+    fn states_any(&self) -> bool {
+        self.loop_count.is_some() || self.background_rgba.is_some()
+    }
+}
+
+/// `true` when `bytes` parse as a file with an `ANMF` chunk.
+fn is_animation_packet(bytes: &[u8]) -> bool {
+    crate::container::parse(bytes)
+        .map(|c| c.first_chunk_with_fourcc(fourcc::ANMF).is_some())
+        .unwrap_or(false)
 }
 
 /// `duration` in `tb` as a §2.7.1.1 `Frame Duration` (ms, 24-bit).
@@ -454,11 +535,7 @@ struct Part<'a> {
 
 /// Merge N complete `.webp` files (one per packet) into one animated
 /// file — see the module docs.
-fn merge_packets(
-    packets: &[Packet],
-    loop_count: u16,
-    background_rgba: [u8; 4],
-) -> CoreResult<Vec<u8>> {
+fn merge_packets(packets: &[Packet], anim: AnimFields) -> CoreResult<Vec<u8>> {
     let mut parts = Vec::with_capacity(packets.len());
     for (i, p) in packets.iter().enumerate() {
         let container = parse_container(&p.data).map_err(|e| {
@@ -477,11 +554,23 @@ fn merge_packets(
     let (canvas_w, canvas_h) = (first.header.width, first.header.height);
     let any_alpha = parts.iter().any(|p| p.header.has_alpha);
 
-    // ANIM: the first packet's when it is an animation, else the options.
-    let anim_payload = match first.container.first_chunk_with_fourcc(fourcc::ANIM) {
-        Some(ch) => ch.payload(first.bytes).to_vec(),
-        None => build_anim_payload(loop_count, background_rgba),
-    };
+    // ANIM: what the caller stated, else the first packet's, else the
+    // defaults — field by field.
+    let packet_anim = first
+        .container
+        .first_chunk_with_fourcc(fourcc::ANIM)
+        .and_then(|ch| crate::anim::AnimHeader::parse(ch.payload(first.bytes)).ok());
+    let anim_payload = build_anim_payload(
+        anim.loop_count
+            .or(packet_anim.map(|a| a.loop_count))
+            .unwrap_or(0),
+        anim.background_rgba
+            .or(packet_anim.map(|a| {
+                let bg = a.background_color;
+                [bg.red, bg.green, bg.blue, bg.alpha]
+            }))
+            .unwrap_or([0, 0, 0, 0]),
+    );
     let meta_chunk = |tag: FourCc| {
         first
             .container
@@ -525,20 +614,12 @@ fn merge_packets(
                     "webp muxer: packet {i} is {w}x{h}, larger than the {canvas_w}x{canvas_h} canvas"
                 )));
             }
-            let mut frame_data = Vec::new();
-            if let Some(alph) = part.container.first_chunk_with_fourcc(fourcc::ALPH) {
-                frame_data.extend_from_slice(raw_chunk(part.bytes, alph));
-            }
-            let bitstream = part
-                .container
-                .first_chunk_with_fourcc(fourcc::VP8L)
-                .or_else(|| part.container.first_chunk_with_fourcc(fourcc::VP8))
+            let frame_data = crate::layer::still_frame_data(part.bytes, &part.container)
                 .ok_or_else(|| {
                     CoreError::invalid(format!(
                         "webp muxer: packet {i} has no VP8L / VP8 bitstream chunk"
                     ))
                 })?;
-            frame_data.extend_from_slice(raw_chunk(part.bytes, bitstream));
             let payload = build_anmf_header_then_data(
                 0,
                 0,

@@ -113,6 +113,8 @@ pub mod encoder;
 #[doc(hidden)]
 pub mod encoder_anim;
 pub mod encoder_vp8;
+#[cfg(feature = "registry")]
+pub mod layer;
 #[doc(hidden)]
 pub mod meta_prefix;
 #[cfg(feature = "registry")]
@@ -144,7 +146,10 @@ pub mod vp8x;
 use oxideav_core::RuntimeContext;
 
 #[cfg(feature = "registry")]
-pub use registry::{WebpDecoder, WebpVp8lEncoderOptions, make_decoder, make_encoder};
+pub use registry::{
+    WebpDecoder, WebpDecoderOptions, WebpVp8lEncoderOptions, make_decoder,
+    make_decoder_with_options, make_encoder,
+};
 
 /// Stable codec identifier the VP8L lossless encoder registers under in the
 /// codec registry — the published `"webp_vp8l"` name.
