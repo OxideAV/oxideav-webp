@@ -16,7 +16,7 @@ categories = ["multimedia::encoding", "multimedia::images"]
 exclude = ["/tests", "/fuzz"]
 
 [dependencies]
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 # VP8 (lossy) bitstream decoder. Pulled in with `default-features = false`
 # so it does NOT drag the `oxideav-core` dep tree into the standalone
 # (`default-features = false`) build of this crate — only `oxideav-vp8`'s
