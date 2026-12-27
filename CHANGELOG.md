@@ -4,6 +4,12 @@ All notable changes to `oxideav-webp` are recorded here.
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/OxideAV/oxideav-webp/compare/v0.4.1...v0.4.2) - 2026-12-27
+
+### Other
+
+- Require oxideav-core 0.3
+
 ## [0.4.1](https://github.com/OxideAV/oxideav-webp/compare/v0.4.0...v0.4.1) - 2026-12-27
 
 ### Other
