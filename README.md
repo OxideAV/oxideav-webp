@@ -96,7 +96,8 @@ accept either):
 | Still | `width` / `height` / `pixel_format` / `color_signal` = what `info` reports (`Rgba` sRGB; `Yuv420P` / `Yuva420P` with the §2.5 limited-range BT.601 signal) | one packet holding the whole file, `pts 0` |
 | Animation (`VP8X` `A` / `ANIM`) | `Rgba` sRGB, the `VP8X` canvas; `extradata` marks the stream as an animation (`container_registry::is_animation_stream`) | one packet per `ANMF` chunk, each a complete one-frame animated file (`VP8X` + `ANIM` + the original `ANMF`; packet 0 also carries `ICCP` / `EXIF` / `XMP `); `pts` cumulative, `duration` = the frame's `Frame Duration` in ms; only the first is a keyframe |
 
-`Demuxer::metadata()` carries `("loop_count", n)` and
+`Demuxer::metadata()` carries `("loop_count", n)` — the number of
+plays, `0` = forever, the `ANIM` `Loop Count` as it is — and
 `("background_color", "#RRGGBBAA")` from `ANIM`. The decoder reads the
 `extradata` record: on an animation stream it composites every packet's
 `ANMF` onto one persistent canvas, so the registry yields the same
@@ -106,14 +107,58 @@ its first composited frame, as before. The muxer writes one packet
 verbatim and merges several into one animated file at the chunk level
 (no pixel is re-encoded): a demuxed packet contributes its `ANMF` as
 is, a still from either encoder becomes a full-canvas `ANMF` with
-blending off, packet durations become `Frame Duration`s, `ANIM` comes
-from the first packet or from the stream's `loop_count` /
-`background_color` options (`0` / `#00000000` by default), and `ICCP` /
+blending off, packet durations become `Frame Duration`s, each `ANIM`
+field comes from the first source that states it — `Muxer::set_metadata`
+(`loop_count`, `background_color`; `carries_metadata_key` answers for
+both), the stream's `loop_count` / `background_color` options, the
+first packet's `ANIM` — else `0` / `#00000000`, and `ICCP` /
 `EXIF` / `XMP ` from the first packet. Lossy (`webp_vp8`), lossless and
 mixed frames therefore mux as they are (`encode_animation` codes every
 frame from RGBA, all lossless or all lossy). `demux(mux(frames)) == frames` for full-canvas `Rgba`
 frames; demux → mux → demux of any file reproduces its composited
 frames, delays, loop count and background.
+
+### Animation layers
+
+By default an animation comes out composited and is written as full
+canvases. The per-frame layer record of the image gateway — a frame
+metadata blob of kind `image-layer`, 28 bytes: version, disposal,
+blending, canvas size (`0` = the stream's), offset, the picture's own
+size; `oxideav_webp::layer::LayerRecord` reads and writes it — carries
+the file's own rectangles instead:
+
+- **Reading.** The decoder option `layers` (`"true"` in
+  `CodecParameters::options`, `WebpDecoderOptions::with_layers`, or
+  `WebpDecoder::with_layers`; declared in the decoder option schema of
+  all three codec ids) makes an animation stream's decoder hand out
+  every `ANMF` frame as its own `Rgba` rectangle with the record:
+  offset `2 × Frame X`, `2 × Frame Y`; the bitstream's width and height;
+  blending bit → `over` (alpha-blend) / `source` (do not blend);
+  disposal bit → `none` / `background`; canvas words `0`. The stream's
+  `width` / `height` stay the canvas. No canvas is kept in this mode.
+  Without the option nothing changes.
+- **Writing.** Both encoders list the kind in
+  `CodecCapabilities::embedded_blob_kinds`. A frame that carries the
+  record is coded at the record's size and placed on the stream's
+  canvas with its offset, blending and disposal; the muxer merges the
+  packets as they are. Frames without a record are full canvases, as
+  before. The encoders read `loop_count` and `background_color` from
+  their options for these frames (the same keys the muxer reads).
+
+What an `ANMF` cannot store is written as the frame that plays the same:
+
+| Record | Written as |
+|---|---|
+| odd offset x or y (`Frame X` / `Frame Y` are stored halved) | the smallest even-aligned rectangle covering the layer, holding the canvas once the layer is drawn, blending off |
+| disposal `previous` (WebP has none) | disposal `none`; the next frame also repaints that rectangle (the union of both rectangles, from the canvas, blending off) |
+| disposal `unspecified` | disposal `none` |
+| layer partly outside the canvas | cut to the canvas |
+| layer wholly outside the canvas | one transparent blended pixel (the frame and its delay stay) |
+
+Layers that need none of this are coded from the frame's own planes.
+The others are played on one `Rgba` canvas the encoder keeps per stream
+(created when the first record arrives; a stream that never carries a
+record never builds it).
 
 The framework `Decoder` emits each still in its **native** layout — one
 `Rgba` plane for lossless, three `Yuv420P` planes (four with `ALPH`,
@@ -231,8 +276,11 @@ The registered encoders take the same controls as options
 (`CodecParameters::options`, schemas published through the codec
 registry): `webp_vp8` — `effort`, `threads`, `qindex`, `quality`,
 `alpha_effort` (`encoder_vp8::WebpVp8EncoderOptions`); `webp_vp8l` — `effort`,
-`threads` (`WebpVp8lEncoderOptions`). `threads = 0` follows the
-`ExecutionContext` the framework announces (serial when none is).
+`threads` (`WebpVp8lEncoderOptions`); both also `loop_count` (plays,
+`0` = forever) and `background_color` (`#rrggbbaa`), shared with the
+muxer. `threads = 0` follows the
+`ExecutionContext` the framework announces (serial when none is). The
+decoders take `layers` (`WebpDecoderOptions`, see *Animation layers*).
 
 ```rust
 fn main() -> Result<(), oxideav_core::Error> {

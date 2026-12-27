@@ -45,6 +45,31 @@ the medians are still stable to a few percent.
 | `benches/backward_reference.rs` | `apply_backward_reference_{nonoverlap_d64_l64,overlap_partial_d4_l64,rle_dist1_l64,manyruns_512_short}` | Decoder-side §5.2.2 `apply_backward_reference` — the LZ77 copy-back that replays one chosen run into the decoded ARGB buffer (`decode_one_symbol`'s length-symbol branch). The `lz77_match` / `lz77_chain` benches measure the *encoder's* hash-chain matcher that **finds** a run; the decoder copy-back that **replays** it had no isolated harness. Four cells isolate the §5.2.2 walk's `dist`/`length` regimes: non-overlap (`dist >= length`, settled-source region copy), partial overlap (`dist = 4 < length = 64`, self-referential read-after-append window repeat), `dist == 1` RLE flat-colour fill (tightest dependency chain), and a 512-element fragmented stream of short runs (per-call entry/guard cost). Each cell `clone`s an LCG-filled literal prefix in `iter_batched` setup so the function's append starts from a fresh buffer outside the measured interval |
 | `benches/anim_encode.rs` | `anim_encode_{lossless,delta,auto}_4f_48` | §2.7.1.1 animation *encode* path (`build_animated_webp`) — the encode mirror of `anim_decode` (round 409): the dirty-rect diff against the previous canvas, the `Auto` mode's keyframe-vs-delta arbitration (two full inner VP8L encodes per frame), and the `ANMF`/`ANIM`/`VP8X` container assembly. Three cells drive one deterministic 4-frame 48×48 moving-square timeline (LCG-textured background + a 12×12 square stepping 8 px/frame) through each `AnimFrameMode` |
 | `benches/distance_code.rs` | `distance_code_{dist1_rle,dist_row_above,dist_small_neighbor,dist_large_nomatch}` | Encoder-side §5.2.2 `pixel_distance_to_distance_code` — the distance-code chooser run (at least) twice per emitted LZ77 backward reference (once in `count_frequencies` to build the DISTANCE frequency table, once in the emit loop). It scans `DISTANCE_MAP` for the smallest distance-map code `c ∈ 1..=120` reconstructing to `D` for the image width, falling back to the scan-line code `D + 120` when none matches (round 301 added a smallest-code early-out that returns on the first match instead of always walking all 120 entries; the matching cells now cost a partial scan, the genuine no-match cell still walks all 120). The `lz77_match` / `lz77_chain` benches time the matcher that *finds* a run and `value_to_prefix` the per-symbol prefix split; the distance→code mapping between them had no isolated harness. Four cells fix `image_width = 256` and vary `distance`: `dist1_rle` (flat-colour RLE, multiple clamp-to-1 map hits), `dist_row_above` (`distance == width`, the `(0,1)` "pixel above" match at index 0 → code 1, cheapest), `dist_small_neighbor` (`distance = 2`, close horizontal neighbour matched mid-scan), and `dist_large_nomatch` (`distance = 70_000`, no map entry matches → full 120-scan + scan-line fallback). Each cell runs an inner loop of 1024 chooser calls, XOR-accumulating the codes |
+| `benches/layer_carriage.rs` | `registry_anim_decode_{composited,layers}`, `registry_{vp8l,vp8}_encode_full`, `registry_vp8l_encode_layers` | The framework animation paths with and without the per-frame `image-layer` record: demux + decode of a 12-frame 128×128 dirty-rectangle timeline (composited canvases / the stored rectangles), and encode + mux of 4 frames (full canvases through either encoder / the first whole and three 32×32 layers) |
+
+## Layer record (2026-12-27) — default paths before and after
+
+The `layers` decoder option and the layered encode are opt-in; the
+paths that existed before were measured on the commit before the change
+and after it, same machine, binaries run alternately (other builds were
+running on the host; the figure is the fastest of 4000 / 150 / 400
+calls, allocations counted by a counting global allocator over one
+call).
+
+| Path (default, no record) | before | after | allocations before → after |
+|---|---|---|---|
+| demux + decode, 12 × 128×128, composited | 288.7 µs | 284.8 µs | 825 → 825 (1 326 354 → 1 326 418 bytes) |
+| `webp_vp8l` encode + mux, 4 × 128×128 | 24.999 ms | 23.895 ms | 61 081 → 61 081 (26 912 785 → 26 912 905 bytes) |
+| `webp_vp8` encode + mux, 4 × 128×128 | 5.037 ms | 4.931 ms | 1 582 → 1 582 (2 529 790 → 2 529 910 bytes) |
+
+The 64 and 120 extra bytes are the larger decoder and encoder objects,
+once per stream. Layer 1 `decode_all` (`anim_decode`) runs the same
+code as before through one extra function call per frame.
+
+New paths (criterion medians, same run): `registry_anim_decode_layers`
+306 µs against 314 µs composited (no canvas is kept or copied);
+`registry_vp8l_encode_layers` 9.06 ms against 27.2 ms for the same four
+pictures as full canvases.
 
 ## Round 498 (2026-12-01) — lossy ladder on `oxideav-vp8` 0.2.10 (#47)
 

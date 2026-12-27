@@ -4,6 +4,34 @@ All notable changes to `oxideav-webp` are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- Animation layers through the registry (OxideAV/oxideav-image #5): the
+  image gateway's per-frame `image-layer` record (28 bytes; read and
+  written by `layer::LayerRecord`, no dependency on the gateway).
+  - Decoder option `layers` (`WebpDecoderOptions`, `make_decoder_with_options`,
+    `WebpDecoder::with_layers`; in the decoder option schema of `webp`,
+    `webp_vp8l`, `webp_vp8`): an animation stream's frames come out as
+    the file's own `ANMF` rectangles (`Rgba`), each with its record —
+    doubled offsets, own size, blending, disposal, canvas words `0`.
+    Off by default; the default path is unchanged.
+  - `webp_vp8l` and `webp_vp8` encoders list the kind in
+    `CodecCapabilities::embedded_blob_kinds`; a frame that carries the
+    record is coded at its own size and placed with its offset,
+    blending and disposal. Odd offsets, disposal "previous" and layers
+    outside the canvas are written as the frame that plays the same
+    (see the README table).
+  - Muxer: `set_metadata` / `carries_metadata_key` for `loop_count`
+    (plays, `0` = forever) and `background_color`; a caller-stated
+    field now wins over the first packet's `ANIM`, field by field
+    (before, the first packet's `ANIM` hid the stream options).
+    `background_color` also reads `#rrrrggggbbbbaaaa`.
+  - Encoder options `loop_count` / `background_color` are parsed (a
+    malformed value is now an error at the encoder, as it was at the
+    muxer) and used for layered frames.
+  - `benches/layer_carriage.rs`: registry decode (composited / layers)
+    and encode + mux (full frames / layers).
+
 ## [0.4.0](https://github.com/OxideAV/oxideav-webp/compare/v0.3.2...v0.4.0) - 2026-12-13
 
 ### Other
