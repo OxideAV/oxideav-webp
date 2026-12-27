@@ -4,6 +4,14 @@ All notable changes to `oxideav-webp` are recorded here.
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/OxideAV/oxideav-webp/compare/v0.4.0...v0.4.1) - 2026-12-27
+
+### Other
+
+- README / CHANGELOG / BENCHMARKS: animation layers
+- Layer record: registry round trips, hostile inputs, tool checks, bench
+- Animation layers through the registry: the image-layer record
+
 ### Added
 
 - Animation layers through the registry (OxideAV/oxideav-image #5): the
