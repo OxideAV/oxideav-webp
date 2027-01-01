@@ -662,6 +662,49 @@ fn awkward_layers() -> (Vec<Layer>, (u32, u32)) {
     (layers, canvas)
 }
 
+/// Some FFmpeg builds only decode still WebP images. Check a known
+/// animation before choosing a reader. Never retry a reader failure on
+/// the actual output with a different tool.
+fn read_animation(input: &std::path::Path) -> Option<Vec<u8>> {
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/animated-3-frames-rgb.webp");
+    for name in ["ffmpeg", "magick"] {
+        let Some(path) = tool(name) else { continue };
+        let decode = |file: &std::path::Path| {
+            let mut cmd = Command::new(&path);
+            if name == "ffmpeg" {
+                cmd.args(["-v", "error", "-i"]).arg(file).args([
+                    "-fps_mode",
+                    "passthrough",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "-",
+                ]);
+            } else {
+                // Keep alpha active from the first (opaque) canvas so a
+                // later no-blend rectangle can replace pixels with clear.
+                cmd.arg(file)
+                    .args(["-alpha", "on", "-coalesce", "-depth", "8", "RGBA:-"]);
+            }
+            cmd.output().expect("run the animation decoder")
+        };
+        let known = decode(&probe);
+        if !known.status.success() || known.stdout.len() != 3 * 64 * 64 * 4 {
+            continue;
+        }
+        let output = decode(input);
+        assert!(
+            output.status.success(),
+            "{name} refused the animation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Some(output.stdout);
+    }
+    None
+}
+
 #[test]
 fn what_an_anmf_cannot_store_plays_the_same() {
     let ctx = ctx();
@@ -708,30 +751,15 @@ fn what_an_anmf_cannot_store_plays_the_same() {
     );
 
     // A black-box decoder plays the file to the same canvases.
-    let Some(ffmpeg) = tool("ffmpeg") else {
-        eprintln!("skip: no black-box decoder on PATH");
+    let dir = scratch("awkward");
+    let input = dir.join("in.webp");
+    std::fs::write(&input, &file).unwrap();
+    let decoded = read_animation(&input);
+    let _ = std::fs::remove_dir_all(&dir);
+    let Some(raw) = decoded else {
+        eprintln!("skip: no external decoder with animated WebP support on PATH");
         return;
     };
-    let dir = scratch("awkward");
-    let (input, output) = (dir.join("in.webp"), dir.join("out.rgba"));
-    std::fs::write(&input, &file).unwrap();
-    let status = Command::new(ffmpeg)
-        .args(["-v", "error", "-y", "-i"])
-        .arg(&input)
-        .args([
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-        ])
-        .arg(&output)
-        .status()
-        .expect("run the black-box decoder");
-    let raw = std::fs::read(&output).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "black-box decoder refused the file");
     let frame_len = (canvas.0 * canvas.1 * 4) as usize;
     assert_eq!(raw.len(), frame_len * layers.len(), "black-box frame count");
     for (i, canvas_px) in raw.chunks(frame_len).enumerate() {
