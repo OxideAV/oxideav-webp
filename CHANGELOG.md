@@ -4,6 +4,12 @@ All notable changes to `oxideav-webp` are recorded here.
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/OxideAV/oxideav-webp/compare/v0.4.2...v0.4.3) - 2027-01-01
+
+### Other
+
+- price long VP8L parses from their symbol counts in one pass
+
 ## [0.4.2](https://github.com/OxideAV/oxideav-webp/compare/v0.4.1...v0.4.2) - 2026-12-27
 
 ### Other
