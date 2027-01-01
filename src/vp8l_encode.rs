@@ -2488,6 +2488,23 @@ impl CostLengths {
         }
     }
 
+    /// Wire cost of the alphabet and every occurrence of its symbols.
+    /// A single leaf consumes no data bits, even if its stored length
+    /// is non-zero. A promoted pair of leaves costs one bit per use.
+    fn priced(&self, counts: &[u32]) -> usize {
+        debug_assert_eq!(self.lengths.len(), counts.len());
+        let header = self.code_lengths_bits();
+        if self.used == 1 {
+            return header;
+        }
+        header
+            + counts
+                .iter()
+                .zip(&self.lengths)
+                .map(|(&n, &len)| n as usize * len as usize)
+                .sum::<usize>()
+    }
+
     /// Exact [`WriteCode::write_code_lengths`] cost (the cheaper of
     /// the §3.7.2.1.1 simple and §3.7.2.1.2 normal forms).
     fn code_lengths_bits(&self) -> usize {
@@ -2510,12 +2527,39 @@ struct StreamCostTables {
 }
 
 impl StreamCostTables {
-    fn build(tokens: &[Token], color_cache_size: usize, image_width: u32) -> Self {
-        Self::from_frequencies(&count_frequencies(tokens, color_cache_size, image_width))
+    /// Gather copy extras and frequencies in the same walk. Reuse
+    /// those counts to price the stream before the next DP pass takes
+    /// the tables. Short parses are cheaper to read twice than to walk
+    /// all five dense alphabets.
+    fn build_and_price(
+        tokens: &[Token],
+        color_cache_size: usize,
+        image_width: u32,
+    ) -> (Self, usize) {
+        if tokens.len() < 96 {
+            let tables =
+                Self::from_frequencies(&count_frequencies(tokens, color_cache_size, image_width));
+            let bits = prefix_codes_and_tokens_bits_from(&tables, tokens, image_width);
+            return (tables, bits);
+        }
+        let mut freqs = Frequencies::new(color_cache_size);
+        let mut extra = 0;
+        for &token in tokens {
+            extra += freqs.count_token_extra_bits(token, image_width);
+        }
+        let tables = Self::from_frequencies(&freqs);
+        let bits = extra + tables.priced(&freqs);
+        (tables, bits)
     }
 
-    /// [`Self::build`] over pre-counted tables (round 409 — the §6.2.2
-    /// plan mirror counts all groups' tables in one walk).
+    fn priced(&self, freqs: &Frequencies) -> usize {
+        self.green.priced(&freqs.green)
+            + self.red.priced(&freqs.red)
+            + self.blue.priced(&freqs.blue)
+            + self.alpha.priced(&freqs.alpha)
+            + self.distance.priced(&freqs.distance)
+    }
+
     fn from_frequencies(freqs: &Frequencies) -> Self {
         Self {
             green: CostLengths::from_freqs(&freqs.green),
@@ -2534,17 +2578,12 @@ impl StreamCostTables {
 /// function is identical to comparing the byte lengths of the streams
 /// the writer would emit (the surrounding transform/cache/meta-prefix
 /// header bits are the same for both).
-// Round 388: the arbitration loop goes through
-// `prefix_codes_and_tokens_bits_from` over shared tables; round 409
-// re-adopted this build-and-score wrapper for the §6.2.2 size-first
-// mirror's entropy-image pricing.
 fn prefix_codes_and_tokens_bits(
     tokens: &[Token],
     color_cache_size: usize,
     image_width: u32,
 ) -> usize {
-    let tables = StreamCostTables::build(tokens, color_cache_size, image_width);
-    prefix_codes_and_tokens_bits_from(&tables, tokens, image_width)
+    StreamCostTables::build_and_price(tokens, color_cache_size, image_width).1
 }
 
 /// [`prefix_codes_and_tokens_bits`] over prebuilt [`StreamCostTables`]
@@ -3245,8 +3284,8 @@ fn arbitrate_stream_plan(
     // iteration's pass-1 model (previously each consumer
     // re-counted frequencies and re-built the length tables).
     let greedy = finalize(greedy_raw.to_vec());
-    let greedy_tables = StreamCostTables::build(&greedy, cache_size, image_width);
-    let greedy_bits = prefix_codes_and_tokens_bits_from(&greedy_tables, &greedy, image_width);
+    let (greedy_tables, greedy_bits) =
+        StreamCostTables::build_and_price(&greedy, cache_size, image_width);
 
     let dp1 = finalize(dp_refine_tokens(
         pixels,
@@ -3254,8 +3293,7 @@ fn arbitrate_stream_plan(
         &greedy_tables,
         cache_hits.as_deref(),
     ));
-    let dp1_tables = StreamCostTables::build(&dp1, cache_size, image_width);
-    let dp1_bits = prefix_codes_and_tokens_bits_from(&dp1_tables, &dp1, image_width);
+    let (dp1_tables, dp1_bits) = StreamCostTables::build_and_price(&dp1, cache_size, image_width);
 
     if dp1_bits >= greedy_bits {
         (greedy, greedy_bits)
@@ -3266,8 +3304,7 @@ fn arbitrate_stream_plan(
             &dp1_tables,
             cache_hits.as_deref(),
         ));
-        let dp2_tables = StreamCostTables::build(&dp2, cache_size, image_width);
-        let dp2_bits = prefix_codes_and_tokens_bits_from(&dp2_tables, &dp2, image_width);
+        let (_, dp2_bits) = StreamCostTables::build_and_price(&dp2, cache_size, image_width);
 
         if dp2_bits < dp1_bits {
             (dp2, dp2_bits)
@@ -7598,21 +7635,7 @@ fn plan_meta_prefix_tokens_with_codes(
     }
     for freqs in &group_freqs {
         let tables = StreamCostTables::from_frequencies(freqs);
-        for (code, counts) in [
-            (&tables.green, &freqs.green),
-            (&tables.red, &freqs.red),
-            (&tables.blue, &freqs.blue),
-            (&tables.alpha, &freqs.alpha),
-            (&tables.distance, &freqs.distance),
-        ] {
-            bits += code.code_lengths_bits()
-                + counts
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &c)| c != 0)
-                    .map(|(sym, &c)| c as usize * code.sym_bits(sym))
-                    .sum::<usize>();
-        }
+        bits += tables.priced(freqs);
     }
     Some(bits)
 }
@@ -9334,16 +9357,7 @@ impl ParseCounts {
             }
         }
 
-        let priced = |counts: &[u32]| -> usize {
-            let code = CostLengths::from_freqs(counts);
-            code.code_lengths_bits()
-                + counts
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &c)| c != 0)
-                    .map(|(sym, &c)| c as usize * code.sym_bits(sym))
-                    .sum::<usize>()
-        };
+        let priced = |counts: &[u32]| CostLengths::from_freqs(counts).priced(counts);
         let minus =
             |a: &[u32], b: &[u32]| -> Vec<u32> { a.iter().zip(b).map(|(x, y)| x - y).collect() };
         let distance_bits = priced(&base.distance);
@@ -12650,6 +12664,39 @@ mod tests {
 
     /// `PackedMatch` round-trips every field at the extremes the match
     /// tables can hold, and no match packs to the empty value.
+    #[test]
+    fn aggregate_token_prices_match_the_wire_walk_at_parse_boundaries() {
+        for n in [0, 1, 95, 96, 97, 8192] {
+            for width in [1, 9, 16, 17, 1600] {
+                for cache_size in [0, 16, 2048] {
+                    let mut tokens = Vec::new();
+                    for i in 0..n {
+                        tokens.push(match i % 5 {
+                            1 if cache_size != 0 => Token::CacheRef {
+                                index: (i % cache_size) as _,
+                            },
+                            2 | 3 => Token::Copy {
+                                length: (3 + i % 255) as _,
+                                distance: (1 + i % 2048) as _,
+                            },
+                            _ => Token::Literal((i as u32).wrapping_mul(0x1234567)),
+                        });
+                    }
+                    let (tables, bits) =
+                        StreamCostTables::build_and_price(&tokens, cache_size, width);
+                    assert_eq!(
+                        bits,
+                        prefix_codes_and_tokens_bits_from(&tables, &tokens, width)
+                    );
+                    assert_eq!(
+                        bits,
+                        token_stream_bits_single_pass(tokens.iter().copied(), cache_size, width)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn packed_match_round_trips_extremes() {
         assert_eq!(PackedMatch::NONE.get(), None);
